@@ -6315,3 +6315,63 @@ test('fresh names: a function that carries a pass\'s names takes numbers of its 
     for (const c of [0, 1, 2, 3, 4]) for (const x of [0, 3, -7]) assert.equal(after(c, x), before(c, x), `${passes}: f(${c}, ${x})`)
   }
 })
+
+// `kept`: what a run of per-function passes makes of a function, kept in the caller's Map from one optimize() to the
+// next and taken where the function comes again with the same text and the module answers its reads the same.
+test('kept: a module optimized again takes its functions and prints the same', () => {
+  const src = `(module (memory 1)
+    (global $k f64 (f64.const 2))
+    (func $sum (export "sum") (param $p i32) (param $n i32) (result i32) (local $i i32) (local $s i32)
+      (block $out (loop $l
+        (br_if $out (i32.ge_s (local.get $i) (local.get $n)))
+        (local.set $s (i32.add (local.get $s) (i32.load (i32.add (local.get $p) (i32.shl (local.get $i) (i32.const 2))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $l)))
+      (local.get $s))
+    (func $half (export "half") (param $x f64) (result f64) (f64.div (f64.add (local.get $x) (f64.const 0)) (global.get $k)))
+    (func $both (export "both") (param $p i32) (result f64)
+      (f64.add (call $half (f64.convert_i32_s (call $sum (local.get $p) (i32.const 4)))) (call $half (f64.const 3)))))`
+  const plain = print(optimize(parse(src)))
+  const kept = new Map()
+  const first = print(optimize(parse(src), { kept, keptCheck: true })), made = kept.get('')[2]
+  assert.equal(first, plain, 'the first module as without a store')
+  assert(made > 0, `${made} runs made`)
+  const again = print(optimize(parse(src), { kept, keptCheck: true }))
+  assert.equal(again, plain, 'the second as the first')
+  assert.equal(kept.get('')[2], made, 'none made again')
+  assert(kept.get('')[1] >= made, `${kept.get('')[1]} taken`)   // (a function comes to its runs once a round)
+  // a function alone changed: the others are taken, it is made
+  const other = src.replace('(i32.const 4)', '(i32.const 5)')
+  assert.equal(print(optimize(parse(other), { kept, keptCheck: true })), print(optimize(parse(other))), 'a module that shares functions')
+  assert(kept.get('')[2] > made, 'the changed function made')
+  // `keep` names the functions worth keeping
+  const some = new Map()
+  optimize(parse(src), { kept: some, keep: name => name === '$sum' })
+  const only = some.get('')[2]
+  assert(only > 0 && only < made, `${only} runs kept of the one function named, ${made} of all`)
+})
+
+test('kept: a function is made again where the module answers its reads another way', () => {
+  // $g calls $h twice with one argument: value numbering makes one call of the two where $h writes nothing, and
+  // keeps both where it stores. The same $g in two modules, $h alone differing.
+  const mod = (h) => `(module (memory 1)
+    (func $h (export "h") (param $x i32) (result i32) ${h})
+    (func $g (export "g") (param $p i32) (result i32) (local $a i32) (local $b i32)
+      (local.set $a (call $h (local.get $p)))
+      (local.set $b (call $h (local.get $p)))
+      (i32.add (local.get $a) (local.get $b))))`
+  const quiet = mod('(i32.add (local.get $x) (i32.const 1))')
+  const counting = mod('(i32.store (local.get $x) (i32.add (i32.load (local.get $x)) (i32.const 1))) (i32.load (local.get $x))')
+  const calls = (src, opts) => print(optimize(parse(src), opts)).split('(func $g')[1].split('call $h').length - 1
+  assert.equal(calls(quiet, { valueNumber: true }), 1, 'one call of a function that writes nothing')
+  assert.equal(calls(counting, { valueNumber: true }), 2, 'two of one that stores')
+  for (const order of [[quiet, counting], [counting, quiet]]) {
+    const kept = new Map()
+    for (const src of order) {
+      const out = optimize(parse(src), { valueNumber: true, kept })
+      assert.equal(print(out), print(optimize(parse(src), { valueNumber: true })), 'as without a store')
+      const { g } = new WebAssembly.Instance(new WebAssembly.Module(compile(out))).exports
+      assert.equal(g(8), src === counting ? 3 : 18, 'each call made where it counts')
+    }
+  }
+})

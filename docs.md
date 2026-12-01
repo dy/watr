@@ -297,6 +297,20 @@ knowledge, e.g. a math runtime whose loads read constant tables.
 optimize(ast, { valueNumber: true, schedule: true, pure: ['$math.pow', '$math.exp'] })
 ```
 
+**`kept`** — a `Map` the caller holds from one `optimize` to the next. What the per-function
+passes make of a function is kept in it, and a later module that brings the same function takes
+the kept tree where it answers what those passes read of a module the same way: the effects of
+the functions it calls, the constant f64 globals it reads. For a compiler whose runtime is
+linked into every program it compiles: the output is the same with and without it.
+`keep: name => boolean` names the functions worth keeping (all, by default), and
+`keptCheck: true` makes every taken tree again and throws where the two differ. Under `''` the
+Map holds the counts `[entries, taken, made]`. Ignored with the region hooks.
+
+```js
+const kept = new Map()
+for (const program of programs) optimize(program, { kept, keep: name => name.startsWith('$__') })
+```
+
 **Shared LICM engine** — `hoistInvariants(func, { analyze, callType?, prefix? })`
 from `watr/optimize` mutates a folded function in place. `analyze(loop, nested)`
 returns a predicate `(expression, privateLocals) => boolean`. Accepting an expression

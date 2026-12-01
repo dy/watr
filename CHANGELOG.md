@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- `optimize(ast, { kept })`: what the per-function passes make of a function is kept in the caller's Map and taken by the next module that brings the same function. `keep` names the functions, `keptCheck` makes each taken tree again.
+- Names made inside a function (`$__inlN_*`, `$__tmN`, `$__ctN*`) are numbered within it: a module prints the same whatever was optimized before it.
+- `tailmerge` on a function that carried a `$__tm0` of an earlier pipeline nested a second block of that label, and its exits branched to the inner one.
+
 ## v5.13.8
 
 - The encoder takes a function's locals in one splice: encoding took the locals times the body.

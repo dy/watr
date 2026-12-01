@@ -10964,6 +10964,107 @@ const hashNode = (node) => {
   return h1 * 2097152 + (h2 >>> 11)   // 32+21 = 53 bits, exact in a float64
 }
 
+// ==================== KEPT FUNCTION WORK ====================
+
+/**
+ * A function's way through a run of per-function passes, kept from one optimize() to the next.
+ *
+ * A caller that optimizes many modules sharing functions (a compiler's runtime, linked into
+ * every program) passes `kept`, a Map it holds from call to call, and may name with `keep`
+ * the functions worth keeping. What a run of passes makes of a function is a matter of the
+ * function's text and of what the run reads of the module: the effects of the functions it
+ * calls (CALLFX) and whether the caller vouched for them (`pure`), the constant f64 globals
+ * it reads (opts.constF64) and, where the run has `rettail`, which of its callees leave
+ * nothing. A function that comes with a text and answers kept before takes a copy of the
+ * tree kept for them; any other is run, and kept. The text is compared whole, so a kept tree
+ * is what the run would have made: `keptCheck` makes it again on every take and throws where
+ * the two differ, which is how a pass that came to read the module some other way would show.
+ *
+ * `kept` is ignored with the region hooks: a kept tree outlives the region that made it.
+ *
+ * @param {Map} store - the caller's: a run and a function's name → its entries; under '' the
+ *   counts `[entries, taken, made]`
+ * @param {{ keep?: (name: string) => boolean, keptCheck?: boolean }} opts
+ */
+const KEPT_LIMIT = 8192, KEPT_TEXTS = 12, KEPT_NEXT = 4
+const keeperOf = (store, opts) => {
+  let counts = store.get('')
+  if (!counts) store.set('', counts = [0, 0, 0])
+  const keep = typeof opts.keep === 'function' ? opts.keep : null
+  // a callee's effects as text, for this call (CALLFX stands over the whole of it)
+  const sigs = new Map()
+  const fxOf = (name) => {
+    let sig = sigs.get(name)
+    if (sig === undefined) {
+      const e = CALLFX ? CALLFX.get(name) : undefined
+      sig = (opts.pure.has(name) ? 'P' : 'p') + (!e ? '' : (e.unknown ? 'U' : 'k') + (e.wMem ? 'W' : 'w') + (e.rMem ? 'R' : 'r') + [...e.wGlob].sort().join(',') + '|' + [...e.rGlob].sort().join(','))
+      sigs.set(name, sig)
+    }
+    return sig
+  }
+  const poolOf = (name) => { const v = opts.constF64 ? opts.constF64.get(name) : undefined; return v === undefined ? '' : typeof v + ':' + literalKey(v) }
+  // the functions a tree calls and the globals it reads, folded or as bare tokens
+  const readsOf = (fn) => {
+    const calls = new Set(), globals = new Set()
+    walkN(fn, (n) => {
+      if (!Array.isArray(n)) return
+      for (let k = 0; k + 1 < n.length; k++) {
+        const x = n[k]
+        if (typeof n[k + 1] !== 'string') continue
+        if (x === 'call' || x === 'return_call') calls.add(n[k + 1])
+        else if (x === 'global.get') globals.add(n[k + 1])
+      }
+    })
+    return { calls: [...calls], globals: [...globals] }
+  }
+  // an entry of this run whose text `f` is, and whose reads the module answers as when it was made
+  const fits = (e, f, id, voids) => {
+    if (e.id !== id || !equal(f, e.in)) return false
+    for (let i = 0; i < e.calls.length; i++) {
+      if (fxOf(e.calls[i]) !== e.fx[i]) return false
+      if (e.voids && voids.has(e.calls[i]) !== e.voids[i]) return false
+    }
+    for (let i = 0; i < e.globals.length; i++) if (poolOf(e.globals[i]) !== e.pool[i]) return false
+    return true
+  }
+  // function node → the entry it last took or made. The entries that followed an entry are tried first: a function
+  // goes the same way through the runs and the module passes between them in most modules that link it, so the
+  // text is compared once, with the one it is.
+  const last = new Map()
+  return {
+    keeps: (f) => typeof f[1] === 'string' && (keep === null || keep(f[1])),
+    /** `f` through the run `id`: the kept tree copied into it, or `apply(f)` and its result kept. Returns the root. */
+    through: (f, id, voids, apply) => {
+      const was = last.get(f), key = id + '\n' + f[1] + '\n' + f.length
+      let e = null, list = store.get(key)
+      if (was !== undefined) for (let i = was.next.length - 1; i >= 0 && e === null; i--) if (fits(was.next[i], f, id, voids)) e = was.next[i]
+      if (e === null && list !== undefined) for (let i = list.length - 1; i >= 0 && e === null; i--) if (!(was !== undefined && was.next.includes(list[i])) && fits(list[i], f, id, voids)) e = list[i]
+      let r = f
+      if (e !== null) {
+        counts[1]++
+        if (opts.keptCheck && !equal(apply(clone(f)), e.out)) throw new Error(`[watr kept] ${f[1]} through ${id}: the kept tree is not what the passes make of it here: a pass read the module past its effects, its pool and its void functions`)
+        // (copied: the passes after this run write into it)
+        const out = clone(e.out)
+        f.length = 0
+        for (let i = 0; i < out.length; i++) f.push(out[i])
+      } else {
+        counts[2]++
+        const before = clone(f), reads = readsOf(before)
+        r = apply(f)
+        if (++counts[0] > KEPT_LIMIT) { store.clear(); store.set('', counts); counts[0] = 1; list = undefined }
+        e = { id, in: before, out: clone(r), next: [], calls: reads.calls, fx: reads.calls.map(fxOf), voids: voids ? reads.calls.map(c => voids.has(c)) : null,
+          globals: reads.globals, pool: reads.globals.map(poolOf) }
+        if (list === undefined) store.set(key, list = [])
+        else if (list.length >= KEPT_TEXTS) list.shift()
+        list.push(e)
+      }
+      if (was !== undefined && !was.next.includes(e)) { if (was.next.length >= KEPT_NEXT) was.next.shift(); was.next.push(e) }
+      last.set(r, e)
+      return r
+    },
+  }
+}
+
 export default function optimize(ast, opts = true) {
   // Standalone passes must not inherit another module's same-named callees.
   // Restore an enclosing optimization when a logging hook invokes us recursively.
@@ -11058,6 +11159,8 @@ function optimizeModule(ast, opts) {
   // the guard below can compare entry vs exit without penalizing required folds.
   if (opts.fold) walkPost(ast, nanFoldNode)
 
+  const keeper = opts.kept instanceof Map && !opts.regionExit ? keeperOf(opts.kept, opts) : null
+
   // Immutable f64 const globals for per-function passes (intguard resolves
   // guard/else consts through the -Os const pool). Refreshed at each round
   // start — stripmut widens the pool; nothing ever makes a global mutable.
@@ -11068,14 +11171,19 @@ function optimizeModule(ast, opts) {
   // "dead" const store to one name could clobber the slot's OTHER user (a
   // real "x"+1 → "x0" miscompile during development). Its target shape (an
   // inliner's zero-inits) is input-borne, so pre-rounds loses nothing.
-  if (opts.deadset) deadset(ast)
-
+  //
   // Lazy selection runs before local reuse and before the size-guard snapshot:
   // its bounded growth is an explicit speed trade. Value numbering/scheduling
   // then use the caller's shapes; rounds clean their holders and shared locals.
-  if (opts.lazySelect) lazySelect(ast)
-  if (opts.valueNumber) valueNumber(ast, opts)
-  if (opts.schedule) schedule(ast, opts)
+  //
+  // Each of the four reads its function, the effects of the functions it calls and
+  // `pure`: with a keeper a function goes through them at once, as through a round's run.
+  const early = [['deadset', deadset], ['lazySelect', lazySelect], ['valueNumber', valueNumber], ['schedule', schedule]].filter(s => opts[s[0]])
+  if (keeper === null) for (const s of early) s[1](ast, opts)
+  else if (early.length) {
+    const id = 'early ' + early.map(s => s[0]).join(' '), all = (f) => { for (const s of early) s[1](f, opts); return f }
+    for (const f of ast) if (Array.isArray(f) && f[0] === 'func') { if (keeper.keeps(f)) keeper.through(f, id, null, all); else all(f) }
+  }
 
   // licm runs ONCE after the rounds + inline: its invariants only exist after inlining, and a
   // later propagate round would forward a single-use hoist back into the loop, undoing it.
@@ -11158,26 +11266,31 @@ function optimizeModule(ast, opts) {
       // `rettail`, which functions leave nothing: none of them another function's passes change
       // within a run, so the order across functions is free.
       const through = (steps) => {
-        let voids = null, simple = false
+        let voids = null, simple = false, id = ''
         for (let si = 0; si < steps.length; si++) {
           if (steps[si][0] === 'rettail') voids = collectVoidFuncs(ast)
           else if (steps[si][0] === 'simplify') simple = true
+          // (a kept run is named by its passes, the node rules by the ones that are on)
+          if (keeper) id += (si ? ' ' : '') + (steps[si][0] === 'simplify' ? SIMPLIFY.filter(([k]) => opts[k]).map(([k]) => k).join('+') : steps[si][0])
         }
-        for (let wi = 0; wi < work.length; wi++) {
-          let f = work[wi]
+        // a walkPost-shaped pass may rebuild the func ROOT (e.g. vacuum cleaning the body list)
+        const apply = (f) => {
           for (let si = 0; si < steps.length; si++) {
             const r = steps[si][0] === 'rettail' ? rettail(f, voids) : steps[si][1](f, opts)
-            // a walkPost-shaped pass may rebuild the func ROOT (e.g. vacuum cleaning the
-            // body list) — write the replacement back and carry the identity forward
-            if (r && r !== f && Array.isArray(r)) {
-              const i = ast.indexOf(f)
-              if (i >= 0) ast[i] = r
-              work[wi] = r
-              if (dirty?.has(f)) { dirty.delete(f); dirty.add(r) }
-              const snap = snapshots.get(f)
-              if (snap !== undefined) { snapshots.delete(f); snapshots.set(r, snap) }
-              f = r
-            }
+            if (r && r !== f && Array.isArray(r)) f = r
+          }
+          return f
+        }
+        for (let wi = 0; wi < work.length; wi++) {
+          const f = work[wi], r = keeper && keeper.keeps(f) ? keeper.through(f, id, voids, apply) : apply(f)
+          // — write the replacement back and carry the identity forward
+          if (r !== f) {
+            const i = ast.indexOf(f)
+            if (i >= 0) ast[i] = r
+            work[wi] = r
+            if (dirty?.has(f)) { dirty.delete(f); dirty.add(r) }
+            const snap = snapshots.get(f)
+            if (snap !== undefined) { snapshots.delete(f); snapshots.set(r, snap) }
           }
         }
         if (simple) for (const n of ast) if (Array.isArray(n) && n[0] !== 'func') simplify(n, opts)
