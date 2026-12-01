@@ -10982,14 +10982,32 @@ const hashNode = (node) => {
  *
  * `kept` is ignored with the region hooks: a kept tree outlives the region that made it.
  *
+ * The store is bounded: past KEPT_LIMIT entries, and half as many made since the last sweep, the
+ * ones no function took since that sweep are dropped (a program's one way through a function,
+ * kept and never met again), and the ones every module takes stay.
+ *
  * @param {Map} store - the caller's: a run and a function's name → its entries; under '' the
- *   counts `[entries, taken, made]`
+ *   counts `[entries, taken, made, sweeps, made since the last sweep]`
  * @param {{ keep?: (name: string) => boolean, keptCheck?: boolean }} opts
  */
-const KEPT_LIMIT = 8192, KEPT_TEXTS = 12, KEPT_NEXT = 4
+const KEPT_LIMIT = 3072, KEPT_TEXTS = 12, KEPT_NEXT = 4
 const keeperOf = (store, opts) => {
   let counts = store.get('')
-  if (!counts) store.set('', counts = [0, 0, 0])
+  if (!counts) store.set('', counts = [0, 0, 0, 0, 0])
+  // the entries taken or made since the last sweep stay (`at`: the sweep an entry was last used in)
+  const sweep = () => {
+    const now = counts[3]
+    let left = 0
+    for (const [key, list] of store) {
+      if (key === '') continue
+      const used = list.filter(e => e.at === now)
+      for (const e of used) e.next = e.next.filter(x => x.at === now)
+      if (used.length) { store.set(key, used); left += used.length } else store.delete(key)
+    }
+    counts[0] = left
+    counts[3] = now + 1
+    counts[4] = 0
+  }
   const keep = typeof opts.keep === 'function' ? opts.keep : null
   // a callee's effects as text, for this call (CALLFX stands over the whole of it)
   const sigs = new Map()
@@ -11042,6 +11060,7 @@ const keeperOf = (store, opts) => {
       let r = f
       if (e !== null) {
         counts[1]++
+        e.at = counts[3]
         if (opts.keptCheck && !equal(apply(clone(f)), e.out)) throw new Error(`[watr kept] ${f[1]} through ${id}: the kept tree is not what the passes make of it here: a pass read the module past its effects, its pool and its void functions`)
         // (copied: the passes after this run write into it)
         const out = clone(e.out)
@@ -11049,13 +11068,15 @@ const keeperOf = (store, opts) => {
         for (let i = 0; i < out.length; i++) f.push(out[i])
       } else {
         counts[2]++
-        const before = clone(f), reads = readsOf(before)
+        // (its text is the tree its last run left, where no module pass wrote into it since: kept once)
+        const before = was !== undefined && equal(f, was.out) ? was.out : clone(f), reads = readsOf(before)
         r = apply(f)
-        if (++counts[0] > KEPT_LIMIT) { store.clear(); store.set('', counts); counts[0] = 1; list = undefined }
-        e = { id, in: before, out: clone(r), next: [], calls: reads.calls, fx: reads.calls.map(fxOf), voids: voids ? reads.calls.map(c => voids.has(c)) : null,
+        counts[4]++
+        if (++counts[0] > KEPT_LIMIT && counts[4] > KEPT_LIMIT >> 1) { sweep(); counts[0]++; list = store.get(key) }
+        e = { id, at: counts[3], in: before, out: clone(r), next: [], calls: reads.calls, fx: reads.calls.map(fxOf), voids: voids ? reads.calls.map(c => voids.has(c)) : null,
           globals: reads.globals, pool: reads.globals.map(poolOf) }
         if (list === undefined) store.set(key, list = [])
-        else if (list.length >= KEPT_TEXTS) list.shift()
+        else if (list.length >= KEPT_TEXTS) { list.shift(); counts[0]-- }
         list.push(e)
       }
       if (was !== undefined && !was.next.includes(e)) { if (was.next.length >= KEPT_NEXT) was.next.shift(); was.next.push(e) }

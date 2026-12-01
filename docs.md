@@ -304,7 +304,8 @@ the functions it calls, the constant f64 globals it reads. For a compiler whose 
 linked into every program it compiles: the output is the same with and without it.
 `keep: name => boolean` names the functions worth keeping (all, by default), and
 `keptCheck: true` makes every taken tree again and throws where the two differ. Under `''` the
-Map holds the counts `[entries, taken, made]`. Ignored with the region hooks.
+Map holds the counts `[entries, taken, made, sweeps]`. It is bounded: past 3,072 entries the ones
+nothing took since the last sweep are dropped. Ignored with the region hooks.
 
 ```js
 const kept = new Map()

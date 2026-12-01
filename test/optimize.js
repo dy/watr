@@ -6375,3 +6375,25 @@ test('kept: a function is made again where the module answers its reads another 
     }
   }
 })
+
+test('kept: the store is bounded, and what every module takes stays in it', () => {
+  const hot = `(func $hot (export "hot") (param $x i32) (result i32) (local $t i32)
+    (local.set $t (i32.mul (local.get $x) (i32.const 3))) (i32.add (local.get $t) (i32.const 0)))`
+  const one = (m, k) => `(func $f${m}_${k} (export "f${m}_${k}") (param $x i32) (result i32) (local $t i32)
+    (local.set $t (i32.add (local.get $x) (i32.const ${m * 1000 + k}))) (i32.mul (local.get $t) (i32.const 1)))`
+  const kept = new Map()
+  let most = 0
+  for (let m = 0; m < 60; m++) {
+    optimize(parse(`(module ${hot} ${Array.from({ length: 50 }, (_, k) => one(m, k)).join('\n')})`), { kept })
+    most = Math.max(most, kept.get('')[0])
+  }
+  const [entries, , made, sweeps] = kept.get('')
+  assert(made > 6000, `${made} runs made of 3,000 functions that never come again`)
+  assert(sweeps >= 2, `${sweeps} sweeps`)
+  assert(most < 3072 + 1536 + 400, `at most ${most} entries at a time`)
+  let held = 0
+  for (const [key, list] of kept) if (key !== '') held += list.length
+  assert(held === entries && held < 3072 + 1536, `${held} entries held, ${entries} counted`)
+  optimize(parse(`(module ${hot})`), { kept })
+  assert.equal(kept.get('')[2], made, 'the function every module brought is still taken')
+})
