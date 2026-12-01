@@ -6259,3 +6259,59 @@ test('coalesce: a catch target preserves zero on the exceptional path', () => {
   const f = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f
   for (const skip of [1, 1, 0, 1, 0]) assert.equal(f(99, skip), skip ? 0 : 1)
 })
+
+// The names a pass makes inside a function (an inlined body's `$__inlN_*`, a merged tail's `$__tmN`, a chain's
+// `$__ctN*`) are numbered within it: a module prints the same whatever was optimized before it, and a pass over a
+// function that already carries such names takes numbers of its own.
+test('fresh names: a module prints the same after another module was optimized', () => {
+  const tail = '(return (i32.add (i32.mul (local.get $x) (i32.const 7)) (i32.const 100001)))'
+  const src = `(module
+    (func $sq (param $a i32) (result i32) (local $t i32)
+      (local.set $t (i32.mul (local.get $a) (local.get $a))) (i32.add (local.get $t) (local.get $t)))
+    (func $cube (param $a i32) (result i32) (local $t i32)
+      (local.set $t (i32.mul (local.get $a) (local.get $a))) (i32.mul (local.get $t) (local.get $a)))
+    (func (export "f") (param $c i32) (param $x i32) (result i32)
+      (if (i32.eq (local.get $c) (i32.const 1)) (then ${tail}))
+      (if (i32.eq (local.get $c) (i32.const 2)) (then ${tail}))
+      (return (i32.add (call $sq (local.get $x)) (call $cube (local.get $x))))))`
+  const chain = n => `(module (func (export "f") (param $op i32) (result i32)
+    ${[0, 1, 2, 3, 4].map(k => `(if (result i32) (i32.eq (local.get $op) (i32.const ${k})) (then (i32.const ${n + k})) (else `).join('')}
+    (i32.const 99)${'))'.repeat(5)}))`
+  for (const [passes, text, made, other] of [['inlineOnce tailmerge', src, ['$__inl', '$__tm'], src.replace(/100001/g, '100002')],
+    ['chainTable', chain(10), ['$__ct'], chain(20)]]) {
+    const first = optimize(parse(text), passes), printed = print(first)
+    for (const name of made) assert(printed.includes(name), `${passes}: ${name} made`)
+    optimize(parse(other), passes)
+    assert.equal(print(optimize(parse(text), passes)), printed, `${passes}: the same text after another module`)
+    const before = new WebAssembly.Instance(new WebAssembly.Module(compile(parse(text)))).exports.f
+    const after = new WebAssembly.Instance(new WebAssembly.Module(compile(first))).exports.f
+    for (const c of [-1, 0, 1, 2, 3, 4, 5]) for (const x of passes === 'chainTable' ? [0] : [0, 3, -7])
+      assert.equal(after(c, x), before(c, x), `${passes}: f(${c}, ${x})`)
+  }
+})
+
+test('fresh names: a function that carries a pass\'s names takes numbers of its own', () => {
+  // a tail merged once, and two more exits alike: the second block's label is not the first's
+  const tail = '(return (i32.add (i32.mul (local.get $x) (i32.const 7)) (i32.const 100001)))'
+  const merged = `(module (func (export "f") (param $c i32) (param $x i32) (result i32)
+    (block $__tm0
+      (br_if $__tm0 (i32.eq (local.get $c) (i32.const 1)))
+      (if (i32.eq (local.get $c) (i32.const 2)) (then ${tail}))
+      (if (i32.eq (local.get $c) (i32.const 3)) (then ${tail}))
+      (return (local.get $x)))
+    (return (i32.const -1))))`
+  // a body inlined once (its local `$__inl1_t`), and a callee with a local of the same name to inline
+  const inlined = `(module
+    (func $cube (param $a i32) (result i32) (local $t i32)
+      (local.set $t (i32.mul (local.get $a) (local.get $a))) (i32.mul (local.get $t) (local.get $a)))
+    (func (export "f") (param $c i32) (param $x i32) (result i32) (local $__inl1_t i32)
+      (local.set $__inl1_t (i32.add (local.get $x) (local.get $c)))
+      (i32.add (call $cube (local.get $x)) (local.get $__inl1_t))))`
+  for (const [passes, text, twice] of [['tailmerge', merged, '$__tm1'], ['inlineOnce', inlined, '$__inl2_t']]) {
+    const out = optimize(parse(text), passes)
+    assert(print(out).includes(twice), `${passes}: ${twice}`)
+    const before = new WebAssembly.Instance(new WebAssembly.Module(compile(parse(text)))).exports.f
+    const after = new WebAssembly.Instance(new WebAssembly.Module(compile(out))).exports.f
+    for (const c of [0, 1, 2, 3, 4]) for (const x of [0, 3, -7]) assert.equal(after(c, x), before(c, x), `${passes}: f(${c}, ${x})`)
+  }
+})

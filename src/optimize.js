@@ -2235,7 +2235,29 @@ const SELTREE_OK = /^(i32|i64|f64|f32)\.(const|add|sub|mul|min|max|abs|neg|sqrt|
  * (interpreter loops) correlate enough for the BTB, so the table keeps its
  * bytecode-VM win.
  */
-let ctUid = 0
+/**
+ * The first number free in `fn` for a name `prefix<number>…`: one past the largest any of its names carries, `from`
+ * where none does. A pass that makes names numbers them by this, so a function's text after it is a matter of the
+ * function alone: a counter of the whole compile numbered each by the functions before it, and the same function
+ * came out of two modules under two spellings.
+ */
+const freshIn = (fn, prefix, from = 0) => {
+  let next = from
+  const at = prefix.length
+  // (walkN hands over the nodes alone: a name is a string among a node's operands)
+  walkN(fn, (n) => {
+    if (!Array.isArray(n)) return
+    for (let k = 1; k < n.length; k++) {
+      const x = n[k]
+      if (typeof x !== 'string' || x.length <= at || !x.startsWith(prefix)) continue
+      let v = 0, i = at
+      for (; i < x.length; i++) { const d = x.charCodeAt(i) - 48; if (d < 0 || d > 9) break; v = v * 10 + d }
+      if (i > at && v >= next) next = v + 1
+    }
+  })
+  return next
+}
+
 const CHAIN_MIN = 5
 const LIGHT_ARM_CAP = 48
 const hasLoadNode = (x) => Array.isArray(x) &&
@@ -2270,7 +2292,8 @@ const chainTable = (ast) => {
     if (nb != null && ka != null) return { s: nb, k: ka }
     return null
   }
-  walkN(ast, (n, parent, idx) => {
+  // (a chain's labels are numbered within its function: each of the module's, or the node handed in)
+  const scan = (fn) => { let next = -1; walkN(fn, (n, parent, idx) => {
     if (!parent || !Array.isArray(n) || n[0] !== 'if') return
     const arms = []
     let scrut = null, resT = void 0, node = n, dflt = null
@@ -2308,9 +2331,10 @@ const chainTable = (ast) => {
     if (new Set(ks).size !== ks.length) return
     const L = Math.min(...ks), H = Math.max(...ks)
     if (H - L + 1 > arms.length * 2) return         // too sparse — the table pays holes
-    const end = `$__ct${ctUid}e`, dLab = `$__ct${ctUid}d`
-    const armLab = arms.map((_, i) => `$__ct${ctUid}_${i}`)
-    ctUid++
+    if (next < 0) next = freshIn(fn, '$__ct')
+    const id = next++
+    const end = `$__ct${id}e`, dLab = `$__ct${id}d`
+    const armLab = arms.map((_, i) => `$__ct${id}_${i}`)
     const byK = new Map(arms.map((a, i) => [a.k, i]))
     const vec = []
     for (let v = L; v <= H; v++) vec.push(byK.has(v) ? armLab[byK.get(v)] : (dflt ? dLab : end))
@@ -2331,7 +2355,9 @@ const chainTable = (ast) => {
         ? ['block', end, ['result', resT], core, ...dflt]
         : ['block', end, core, ...dflt])
       : core
-  })
+  }) }
+  if (Array.isArray(ast) && ast[0] === 'module') { for (const n of ast) if (Array.isArray(n) && n[0] === 'func') scan(n) }
+  else scan(ast)
   return ast
 }
 
@@ -2537,7 +2563,10 @@ const seltree = (ast) => {
  *     no goto, so execution between branch points is linear
  */
 const guardRefine = (ast) => {
-  if (Array.isArray(ast)) for (const node of ast) if (Array.isArray(node) && node[0] === 'func') { refineGuards(node); foldStrProbes(node) }
+  if (!Array.isArray(ast)) return ast
+  // (a function handed in, as the rounds hand one, or each of a module's)
+  if (ast[0] === 'func') { refineGuards(ast); foldStrProbes(ast); return ast }
+  for (const node of ast) if (Array.isArray(node) && node[0] === 'func') { refineGuards(node); foldStrProbes(node) }
   return ast
 }
 
@@ -5675,9 +5704,11 @@ const specializeParams = (ast) => {
  * @param {Array} ast
  * @returns {Array}
  */
-const rettail = (ast) => {
-  if (!Array.isArray(ast) || ast[0] !== 'module') return ast
-  const voidFuncs = collectVoidFuncs(ast)
+const rettail = (ast, voids) => {
+  // one function with the module's void functions handed in (the rounds, a function at a time), or the module
+  const one = Array.isArray(ast) && ast[0] === 'func' && voids instanceof Set
+  if (!one && (!Array.isArray(ast) || ast[0] !== 'module')) return ast
+  const voidFuncs = one ? voids : collectVoidFuncs(ast)
   const stackNeutral = (n) => {
     if (n === 'nop' || n === 'unreachable' || n === 'return') return true
     if (!Array.isArray(n)) return false
@@ -5770,7 +5801,7 @@ const rettail = (ast) => {
     loop.splice(2, 0, ['result', T])
     if (loopIdx === n - 2) node.pop()
   }
-  for (const node of ast.slice(1)) {
+  for (const node of one ? [ast] : ast.slice(1)) {
     if (!Array.isArray(node) || node[0] !== 'func') continue
     const results = node.reduce((k, c) => Array.isArray(c) && c[0] === 'result' ? k + c.length - 1 : k, 0)
     if (results > 1) continue
@@ -6000,7 +6031,6 @@ const hash32 = (s) => {
   return (h >>> 0).toString(36)
 }
 
-let tmUid = 0
 const tailmerge = (ast) => {
   walkN(ast, (fn) => {
     if (!Array.isArray(fn) || fn[0] !== 'func') return
@@ -6044,8 +6074,9 @@ const tailmerge = (ast) => {
     // stale [parent, idx] would rewrite whatever statement NOW sits there into a
     // br_if with this group's label (silent misdirection, or a crash on a hole).
     const chosen = [...groups.values()].filter(g => g.sites.length >= 2)
+    let next = chosen.length ? freshIn(fn, '$__tm') : 0
     for (const g of chosen) {
-      const label = '$__tm' + tmUid++
+      const label = '$__tm' + next++
       const siteSet = new Set(g.sites)
       walk(fn, (n, parent, idx) => {
         if (parent && siteSet.has(n)) {
@@ -6682,7 +6713,6 @@ const propagate = (ast) => {
 // every caller of a small body), so the lift lives here once.
 
 const EMPTY_MAP = new Map()
-let inlineUid = 0
 // Bumped by every splice that can GROW the binary (inline / inlineOnce /
 // inlineMacro expansion). The driver's exit size-guard exists solely for these —
 // when none fired during rounds, every executed pass was size-monotone and both
@@ -6879,9 +6909,8 @@ const inlSoleCallerCandidate = (fn, name, pinned, otherRef, pin) => {
  *     (local.set $__inlN_l reset) …          ;; only locals that rely on zero-init
  *     …body, renamed, `return X` → `br $__inlN X`…)
  */
-const buildInline = (params, locals, inlResult, cBody, args) => {
+const buildInline = (params, locals, inlResult, cBody, args, uid) => {
   inflations++
-  const uid = ++inlineUid
   const exit = `$__inl${uid}`
   const rename = new Map()
   for (const p of params) rename.set(p.name, `$__inl${uid}_${p.name.slice(1)}`)
@@ -7057,12 +7086,14 @@ const inline = (ast, { simdOnly = false, pin = EMPTY_SET, touched = null } = {})
       if (fn === callee || !callers?.has(fn)) continue
       const addDecls = []
       const before = replaced
+      let uid = -1
       for (let i = inlBodyStart(fn); i < fn.length; i++) {
         fn[i] = walkPostN(fn[i], (n) => {
           if (!Array.isArray(n) || n[0] !== 'call' || n[1] !== calleeName) return
           const args = n.slice(2)
           if (args.length !== params.length) return  // arity mismatch — leave the call
-          const { block, decls } = buildInline(params, locals, inlResult, cBody, args)
+          if (uid < 0) uid = freshIn(fn, '$__inl', 1)
+          const { block, decls } = buildInline(params, locals, inlResult, cBody, args, uid++)
           addDecls.push(...decls)
           replaced++
           return block
@@ -7158,7 +7189,7 @@ const inlineWrappers = (ast, { pin = EMPTY_SET, touched = null } = {}) => {
     if (bad) continue
     const args = call.slice(2)
     if (args.length !== p.params.length) continue            // arity mismatch — leave it
-    const { block, decls } = buildInline(p.params, p.locals, p.inlResult, callee.slice(inlBodyStart(callee)), args)
+    const { block, decls } = buildInline(p.params, p.locals, p.inlResult, callee.slice(inlBodyStart(callee)), args, freshIn(w, '$__inl', 1))
     // graft: replace the call node in place (the wrapper keeps its conversions)
     const graft = (n) => {
       if (!Array.isArray(n)) return false
@@ -7652,7 +7683,7 @@ const inlineOnce = (ast, { pin = EMPTY_SET } = {}) => {
           if (done || !Array.isArray(n) || n[0] !== 'call' || n[1] !== calleeName) return
           const args = n.slice(2)
           if (args.length !== params.length) return  // arity mismatch — leave it
-          const lifted = buildInline(params, locals, inlResult, cBody, args)
+          const lifted = buildInline(params, locals, inlResult, cBody, args, freshIn(fn, '$__inl', 1))
           decls = lifted.decls
           done = true
           return lifted.block
@@ -8702,23 +8733,6 @@ const collectVoidFuncs = (ast) => {
 }
 
 const unbranch = (ast) => {
-  const voidFuncs = collectVoidFuncs(ast)
-  // A statement that provably leaves nothing on the stack. `return` mid-body is fine
-  // (dead tail); anything unrecognized — including bare tokens — bails the transform.
-  const stackNeutral = (n) => {
-    if (n === 'nop' || n === 'unreachable' || n === 'return') return true
-    if (!Array.isArray(n)) return false
-    const op = n[0]
-    if (op === 'param' || op === 'result' || op === 'local' || op === 'type' || op === 'export') return true
-    if (op === 'local.set' || op === 'global.set' || op === 'drop' || op === 'nop' || op === 'return' ||
-        op === 'br' || op === 'unreachable' || op === 'memory.copy' || op === 'memory.fill' ||
-        op === 'store' || op?.includes?.('.store')) return true
-    if (op === 'br_if') return n.length <= 3 // (br_if l cond) — no extra value operand
-    if (op === 'block' || op === 'loop' || op === 'if')
-      return !n.some(c => Array.isArray(c) && c[0] === 'result')
-    if (op === 'call') return voidFuncs.has(n[1])
-    return false
-  }
   walkN(ast, (node) => {
     if (!Array.isArray(node)) return
     const op = node[0]
@@ -11108,8 +11122,8 @@ function optimizeModule(ast, opts) {
   // module the bulk converges in round one, so later rounds cost almost nothing).
   // Module-scoped passes always run; their mutations re-dirty functions through the
   // per-func snapshots.
-  const MODULE_SCOPE = new Set(['stripmut', 'globals', 'guardRefine', 'macro', 'spec', 'inlineOnce',
-    'dedupe', 'dedupTypes', 'packData', 'treeshake', 'minifyImports', 'reorder', 'unbranch', 'rettail'])
+  const MODULE_SCOPE = new Set(['stripmut', 'globals', 'macro', 'spec', 'inlineOnce',
+    'dedupe', 'dedupTypes', 'packData', 'treeshake', 'minifyImports', 'reorder'])
   const collectFuncs = () => { const out = []; for (const n of ast) if (Array.isArray(n) && n[0] === 'func') out.push(n); return out }
   let snapshots = new Map()  // let: region-arena Slice 1's regionExit hook rebinds this on relocation (see runRounds)
   let dirty = null // null = everything
@@ -11137,34 +11151,44 @@ function optimizeModule(ast, opts) {
       if (opts.constF64.size > poolBefore) dirty = null
       const funcsNow = collectFuncs()
       const work = dirty ? funcsNow.filter(f => dirty.has(f)) : funcsNow
-      // a walkPost-shaped pass may rebuild the func ROOT (e.g. vacuum cleaning the
-      // body list) — write the replacement back and carry the identity forward
-      const per = (fn) => {
+      // The round's passes in their order, as runs: a pass over the module, or the passes between two
+      // such that each look inside one function. A run takes a function through all of its passes
+      // before the next function. A pass of that kind reads its function, the options, the effects
+      // of the functions it calls (CALLFX), the pool of constant globals (opts.constF64) and, for
+      // `rettail`, which functions leave nothing: none of them another function's passes change
+      // within a run, so the order across functions is free.
+      const through = (steps) => {
+        let voids = null, simple = false
+        for (let si = 0; si < steps.length; si++) {
+          if (steps[si][0] === 'rettail') voids = collectVoidFuncs(ast)
+          else if (steps[si][0] === 'simplify') simple = true
+        }
         for (let wi = 0; wi < work.length; wi++) {
-          const f = work[wi], r = fn(f, opts)
-          if (r && r !== f && Array.isArray(r)) {
-            const i = ast.indexOf(f)
-            if (i >= 0) ast[i] = r
-            work[wi] = r
-            if (dirty?.has(f)) { dirty.delete(f); dirty.add(r) }
-            const snap = snapshots.get(f)
-            if (snap !== undefined) { snapshots.delete(f); snapshots.set(r, snap) }
+          let f = work[wi]
+          for (let si = 0; si < steps.length; si++) {
+            const r = steps[si][0] === 'rettail' ? rettail(f, voids) : steps[si][1](f, opts)
+            // a walkPost-shaped pass may rebuild the func ROOT (e.g. vacuum cleaning the
+            // body list) — write the replacement back and carry the identity forward
+            if (r && r !== f && Array.isArray(r)) {
+              const i = ast.indexOf(f)
+              if (i >= 0) ast[i] = r
+              work[wi] = r
+              if (dirty?.has(f)) { dirty.delete(f); dirty.add(r) }
+              const snap = snapshots.get(f)
+              if (snap !== undefined) { snapshots.delete(f); snapshots.set(r, snap) }
+              f = r
+            }
           }
         }
+        if (simple) for (const n of ast) if (Array.isArray(n) && n[0] !== 'func') simplify(n, opts)
       }
-      let fused = false
+      let run = null, fused = false
       for (const [key, fn] of PASSES) {
-        if (!opts[key] || key === 'inline' || key === 'inlineWrappers' || key === 'devirt' || key === 'licm' || key === 'lsr' || key === 'cse' || key === 'deadset' || key === 'conditions' || key === 'unroll2' || key === 'sortLocals' || key === 'poolConstants' || key === 'valueNumber' || key === 'schedule' || key === 'lazySelect' ||
+        // (`outline` is the module's, run once after the rounds: of one function it makes nothing)
+        if (!opts[key] || key === 'inline' || key === 'inlineWrappers' || key === 'devirt' || key === 'licm' || key === 'lsr' || key === 'cse' || key === 'deadset' || key === 'conditions' || key === 'unroll2' || key === 'sortLocals' || key === 'poolConstants' || key === 'valueNumber' || key === 'schedule' || key === 'lazySelect' || key === 'outline' ||
             (skipInline && key === 'inlineOnce')) continue
-        if (SIMPLIFY_KEYS.has(key)) {
-          if (!fused) {
-            fused = true
-            per((f) => simplify(f, opts))
-            for (const n of ast) if (Array.isArray(n) && n[0] !== 'func') simplify(n, opts)
-          }
-          continue
-        }
         if (MODULE_SCOPE.has(key)) {
+          if (run) { through(run); run = null }
           ast = fn(ast, opts)
           // stripmut just widened the immutable pool — refresh NOW so this
           // round's intguard (later in pass order) resolves through it. Waiting
@@ -11173,8 +11197,12 @@ function optimizeModule(ast, opts) {
           if (key === 'stripmut') opts.constF64 = constF64Globals(ast)
           continue
         }
-        per(fn)
+        if (run === null) run = []
+        // (the node rules run fused, at the first of them)
+        if (!SIMPLIFY_KEYS.has(key)) run.push([key, fn])
+        else if (!fused) { fused = true; run.push(['simplify', simplify]) }
       }
+      if (run) through(run)
       const next = new Set()
       // convergence via content hash, not clone+equal: one pass per function, no
       // retained deep copies. A collision only marks a changed function clean —
@@ -11286,14 +11314,12 @@ function optimizeModule(ast, opts) {
 
 /** Count AST nodes (fast size heuristic). */
 export { count as size, count, binarySize }
-// Reset the per-compile name-uid counters (inline/outline/tailmerge/chainTable
-// generated locals). Callers that drive a full COMPILE PIPELINE (e.g. jz: its
-// pre-watr phase calls inline/inlineOnce directly, then optimize() runs later)
-// call this ONCE at pipeline start — resetting inside optimize() itself both
-// missed the direct entries and risked intra-pipeline name collisions with
-// already-embedded $__inlN locals. Text determinism is the caller's per-compile
-// contract; monotone growth within one pipeline guarantees no collisions.
-export const resetNameUids = () => { ctUid = outUid = tmUid = inlineUid = 0 }
+// Reset the per-compile counter of outlined helpers' names (`$__outN`, functions of
+// the module). Callers that drive a full COMPILE PIPELINE (e.g. jz) call this ONCE
+// at pipeline start, so a recompile emits the text of a first compile. The names
+// made INSIDE a function (an inlined body's `$__inlN_*`, a merged tail's `$__tmN`,
+// a chain's `$__ctN*`) are numbered within it (freshIn) and need no reset.
+export const resetNameUids = () => { outUid = 0 }
 // Also reachable as a property of the default export: callers on a published
 // watr without this feature can probe `optimize.resetNameUids?.()` instead of
 // a named import (which would hard-fail module resolution).
