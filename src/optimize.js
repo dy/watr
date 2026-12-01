@@ -11253,6 +11253,8 @@ function optimizeModule(ast, opts) {
   // per-func snapshots.
   const MODULE_SCOPE = new Set(['stripmut', 'globals', 'macro', 'spec', 'inlineOnce',
     'dedupe', 'dedupTypes', 'packData', 'treeshake', 'minifyImports', 'reorder'])
+  // (passes that look inside one function and run over every function each round)
+  const EVERY = new Set(['guardRefine', 'unbranch', 'rettail'])
   const collectFuncs = () => { const out = []; for (const n of ast) if (Array.isArray(n) && n[0] === 'func') out.push(n); return out }
   let snapshots = new Map()  // let: region-arena Slice 1's regionExit hook rebinds this on relocation (see runRounds)
   let dirty = null // null = everything
@@ -11315,6 +11317,14 @@ function optimizeModule(ast, opts) {
           }
         }
         if (simple) for (const n of ast) if (Array.isArray(n) && n[0] !== 'func') simplify(n, opts)
+        // Three of a run's passes are every function's each round, not the changed ones' alone: a module pass
+        // of this round (an inlining into it) may have left a function they read anew, and the round after
+        // would come to it behind its other passes.
+        if (dirty && steps.some(s => EVERY.has(s[0]))) {
+          const mine = new Set(work)
+          for (const f of ast) if (Array.isArray(f) && f[0] === 'func' && !mine.has(f))
+            for (let si = 0; si < steps.length; si++) if (EVERY.has(steps[si][0])) { if (steps[si][0] === 'rettail') rettail(f, voids); else steps[si][1](f, opts) }
+        }
       }
       let run = null, fused = false
       for (const [key, fn] of PASSES) {
