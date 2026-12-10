@@ -6488,6 +6488,15 @@ const deadset = (ast) => {
         driveList(n, i, k, env2, inner)
         return
       }
+      // a branch's operands (a carried value, a test, an index) run before it jumps: a store
+      // among them goes on into the branch, as the scan's own `br`/`br_if`/`br_table` do, not
+      // past it (a store in the value a taken br_if carries reaches what follows its label)
+      if (op === 'br' || op === 'br_if' || op === 'br_table') {
+        const kb = op === 'br' ? { jump: true, t: env[n[1]] } : op === 'br_if' ? { brif: true, t: env[n[1]], k, env }
+          : { table: true, labels: n.filter((c, j) => j > 0 && typeof c === 'string'), env }
+        driveList([null, ...n.filter((c, j) => j > 0 && Array.isArray(c))], 1, kb, env, catches)
+        return
+      }
       driveList(n, 1, k, env, catches)
     }
     let bodyStart = typeof fn[1] === 'string' && fn[1][0] === '$' ? 2 : 1

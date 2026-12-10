@@ -5280,6 +5280,30 @@ test('deadset: store read through a br_if exit path stays', () => {
   assert.equal(run.k(2), 1)
 })
 
+// A store among a branch's operands (the value a br_if or br carries, a br_if's test, a br_table's
+// index) runs before the branch jumps, and goes on into it: where the branch is taken, the store
+// reaches what follows its label. The driver that starts each store's scan gave a branch's operands
+// the continuation past the branch, as of any other node, so the store below met the block's own
+// `(local.set $c 1)` and was dropped: f(-1) answered 0 for 2.5. A generator of value blocks with
+// value-carrying br_if exits met it in 4 of 2,000 modules.
+test('deadset: a store in a branch\'s operand reaches the branch\'s label', () => {
+  for (const [label, branch] of [
+    ['a br_if\'s value', '(drop (br_if $out (block (result f64) (local.set $c (f64.const 2.5)) (local.get $p)) (f64.lt (local.get $p) (f64.const 0))))'],
+    ['a br\'s value', '(if (f64.lt (local.get $p) (f64.const 0)) (then (br $out (block (result f64) (local.set $c (f64.const 2.5)) (local.get $p)))))'],
+    ['a br_if\'s test', '(drop (br_if $out (local.get $p) (block (result i32) (local.set $c (f64.const 2.5)) (f64.lt (local.get $p) (f64.const 0)))))'],
+    ['a br_table\'s index', '(drop (block $in (result f64) (br_table $in $out (local.get $p) (block (result i32) (local.set $c (f64.const 2.5)) (f64.lt (local.get $p) (f64.const 0))))))'],
+  ]) {
+    const src = `(module (func (export "f") (param $p f64) (result f64) (local $c f64)
+      (drop (block $out (result f64) ${branch} (local.set $c (f64.const 1)) (f64.const 0)))
+      (local.get $c)))`
+    for (const opts of ['deadset', true]) {
+      const f = new WebAssembly.Instance(new WebAssembly.Module(compile(optimize(parse(src), opts)))).exports.f
+      assert.equal(f(-1), 2.5, `${label}, ${opts === true ? 'the default pipeline' : opts}: the taken branch reads the store`)
+      assert.equal(f(3), 1, `${label}, ${opts === true ? 'the default pipeline' : opts}: the way on reads the later store`)
+    }
+  }
+})
+
 test('deadset: exception edge to a reading catch keeps the store', () => {
   // `set x 1e6 → try { call (throws) → set x 0 } catch → get x`: the linear
   // scan reaches the killer store, but the call's exception edge lands at the
