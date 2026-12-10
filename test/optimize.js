@@ -5459,6 +5459,35 @@ test('branch: constant-index br_table folds to the selected br (unsigned, OOR â†
   }
 })
 
+// A branch whose test is a constant is decided, and keeps its other operands: the value a `br_if`
+// carries goes with the `br` where the test holds, and is the `br_if`'s own value where it fails
+// (`(drop (br_if $l v (i32.const 0)))` is `(drop v)`); a `br_table`'s goes with the branch it
+// takes. The fold made `(br $l)` of the first, an invalid module ("expected 1 elements on the
+// stack for branch"), and `(nop)` of the second, invalid under its `drop` or, once the drop
+// went, without the value's effects: a log call, a tee the function reads after. Each module is
+// run as written, after `branch` and after the default pipeline.
+test('branch: a decided br_if and br_table keep the value they carry', () => {
+  const mod = (body) => `(module (import "env" "log" (func $log (param f64) (result f64)))
+    (func (export "f") (param $p f64) (result f64) (local $x f64) ${body}))`
+  for (const [label, body] of [
+    ['taken, its value the block\'s', '(block $l (result f64) (drop (br_if $l (local.get $p) (i32.const 1))) (f64.const 2))'],
+    ['taken through a folded test', '(block $l (result f64) (drop (br_if $l (f64.mul (local.get $p) (f64.const 3)) (f64.gt (f64.const 2.5) (f64.const 1)))) (f64.const 2))'],
+    ['not taken, its value a call', '(f64.add (block $l (result f64) (drop (br_if $l (call $log (local.get $p)) (i32.const 0))) (f64.const 2)) (f64.const 1))'],
+    ['not taken, its value a tee read after', '(drop (block $l (result f64) (drop (br_if $l (local.tee $x (local.get $p)) (i32.const 0))) (f64.const 2))) (local.get $x)'],
+    ['not taken, its value an operand', '(block $l (result f64) (f64.add (br_if $l (local.get $p) (i32.const 0)) (f64.const 1)))'],
+    ['a table\'s value', '(f64.add (block $a (result f64) (drop (block $b (result f64) (br_table $b $a (call $log (local.get $p)) (i32.const 1)))) (f64.const 2)) (f64.const 1))'],
+  ]) {
+    const src = mod(body)
+    const go = (bytes) => { const log = []; const f = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: { log: v => (log.push(v), v) } }).exports.f; return [f(5), f(-1.5), log.join()].join(' | ') }
+    const want = go(compile(src))
+    for (const opts of ['branch', true]) {
+      const out = compile(print(optimize(parse(src), opts)))
+      assert.ok(WebAssembly.validate(out), `${label}: ${opts === true ? 'the default pipeline' : opts} makes a valid module`)
+      assert.equal(go(out), want, `${label}: ${opts === true ? 'the default pipeline' : opts} answers as written`)
+    }
+  }
+})
+
 test('unclamp+intguard: convert-wrapped select-read with a DEFINING tee guard collapses fully', () => {
   // The interpreter register-file shape: ToInt32(checked reg[a]) where the
   // select-form read wraps its load in f64.convert (int elements) and the

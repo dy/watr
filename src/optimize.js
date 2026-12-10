@@ -1435,12 +1435,16 @@ const branch = (ast) => {
 
     // (br_if $label (i32.const 0)) → nop
     // (br_if $label (i32.const N)) → br $label (N != 0)
+    // A test decided keeps the branch's other operands: the values it carries go with
+    // the `br` where it is taken, and stay where they are where it is not (a `br_if`
+    // not taken leaves its value on the stack, `(drop (br_if $l v (i32.const 0)))` is `(drop v)`).
     if (op === 'br_if' && node.length >= 3) {
       const cond = node[node.length - 1]
       const c = getConst(cond)
       if (!c) return
-      if (c.value === 0 || c.value === ZERO64) return ['nop']
-      return ['br', node[1]]
+      const values = node.slice(2, -1)
+      if (c.value === 0 || c.value === ZERO64) return values.length === 0 ? ['nop'] : values.length === 1 ? values[0] : undefined
+      return ['br', node[1], ...values]
     }
 
     // (br_table $l0 … $lN-1 $dflt (i32.const K)) → br to the selected label —
@@ -1454,7 +1458,8 @@ const branch = (ast) => {
       const labels = node.slice(1, -1).filter(x => typeof x === 'string' && x[0] === '$')
       if (!labels.length) return
       const k = Number(c.value) >>> 0
-      return ['br', labels[k < labels.length - 1 ? k : labels.length - 1]]
+      // (the value the table carries goes with the branch it takes)
+      return ['br', labels[k < labels.length - 1 ? k : labels.length - 1], ...node.slice(1, -1).filter(Array.isArray)]
     }
 
     // (select a b (i32.const 0)) → b
