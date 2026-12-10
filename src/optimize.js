@@ -4724,11 +4724,13 @@ const sinkSets = (funcNode, params, useCounts, inTry = false) => {
     // the win class is near-adjacent; unbounded scans cost quadratic time for
     // nothing). Crossed statements must not write the value's inputs, and when the
     // value reads memory they must not write memory or call out.
-    const vLocals = new Set(), vGlobals = new Set()
+    // (vLocals: the locals the value reads, a tee among them; vWrites: those it sets or tees)
+    const vLocals = new Set(), vWrites = new Set(), vGlobals = new Set()
     let vExit = false
     const vScan = (n) => {
       const op = n[0]
       if (typeof op === 'string' && (SCHED_BRANCH.has(op) || op.startsWith('br_on_'))) vExit = true
+      if ((op === 'local.set' || op === 'local.tee') && typeof n[1] === 'string') vWrites.add(n[1])
       if ((op === 'local.get' || op === 'local.tee') && typeof n[1] === 'string') vLocals.add(n[1])
       else if (op === 'global.get' && typeof n[1] === 'string') vGlobals.add(n[1])
       let h = 0
@@ -4781,8 +4783,12 @@ const sinkSets = (funcNode, params, useCounts, inTry = false) => {
         // crossed pure subtrees may read globals/memory — an effectful value must
         // not move past them unless its summarized callees write neither
         if (hit && state.reads && !vPure && !(vFx && !vFx.wMem && !vFx.wGlob.size)) hit = null
-        // a crossed local write clobbers the value's input, or the target before its read
-        if (hit && state.writes.size && (state.writes.has(name) || [...vLocals].some(x => state.writes.has(x)))) hit = null
+        // The value now evaluates after the code it crosses, and the two commute only where
+        // neither writes a local the other reads or writes: a crossed write clobbers the
+        // value's input or the target before its read, and of a local the value writes too it
+        // becomes the earlier write, which the value's then overwrites. (The crossed reads of
+        // a local the value writes: `skipped`, below.)
+        if (hit && state.writes.size && (state.writes.has(name) || [...vLocals, ...vWrites].some(x => state.writes.has(x)))) hit = null
         // An exit can expose caller locals without reading them in the value:
         // a bailout or handler observes writes that originally had not run yet.
         if (hit && state.writes.size && (vExit || inTry && mayThrow(val))) hit = null
@@ -4805,11 +4811,7 @@ const sinkSets = (funcNode, params, useCounts, inTry = false) => {
     }
     if (!hit) continue
     // the sunk value now evaluates AFTER the skipped leaves — it must not write them
-    if (skipped.size) {
-      let writes = false
-      walkN(setNode[2], n => { if (Array.isArray(n) && (n[0] === 'local.set' || n[0] === 'local.tee') && skipped.has(n[1])) writes = true })
-      if (writes) continue
-    }
+    if ([...vWrites].some(x => skipped.has(x))) continue
     const uses = useCounts.get(name) || { gets: 0, sets: 0, tees: 0 }
     // Sole set+get pair → substitute the value outright (decl dies next sweep);
     // otherwise fuse into a tee at the get site. Either way the value's evaluation

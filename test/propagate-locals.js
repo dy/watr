@@ -687,3 +687,28 @@ test('propagate-locals: invariant float literals must pay for every retained rea
     (f64.add (local.get $x) (f64.add (local.get $x) (local.get $y)))))`, [['f', 2], ['f', -0]],
     wat => assert.ok(wat.includes('$x'), 'repeated f64 constants would enlarge the body'))
 })
+
+// A set's value sunk into its local's one read evaluates after what it crosses on the way, so the
+// two must commute: neither may write a local the other reads or writes. A value that writes a
+// local the crossed code writes too (`$t` below: the first value block writes it, and the second
+// block writes it before the read of `$s` the value sinks to) moved after that write and overwrote
+// it: `f(14)` answered 14 for 28, the second sum reading the old `$s` where `$c` was set (watr
+// 5.13.8; jz's generated suite met it). Each shape is run as written, after `propagate` and after
+// the default pipeline; each answered 14 before the value's writes were asked.
+const crossedWrite = ([value, crossed, sum = '(f64.add (local.get $s) (local.get $c))']) => `(module (import "env" "isStr" (func $isStr (param i64) (result i32)))
+  (func (export "f") (param $c f64) (result f64) (local $s f64) (local $t f64) (local $u f64) (local $k i32)
+    (local.set $s (block (result f64) ${value} ${sum}))
+    (local.set $s (block (result f64) ${crossed}
+      (if (result f64) (call $isStr (i64.reinterpret_f64 (local.tee $u (local.get $s))))
+        (then (f64.const 0))
+        (else (if (result f64) (f64.eq (local.get $u) (local.get $u)) (then (f64.add (local.get $u) (local.get $t))) (else (f64.const -1)))))))
+    (local.get $s)))`
+for (const [label, shape] of [
+  ['as jz met it, the sum reading the value\'s own write', ['(local.set $t (local.get $s))', '(local.set $t (local.get $c))', '(f64.add (local.get $t) (local.get $c))']],
+  ['the value\'s write in an `if` arm', ['(if (f64.ge (local.get $s) (f64.const 0)) (then (local.set $t (local.get $s))))', '(local.set $t (local.get $c))']],
+  ['the value\'s write in a loop', ['(loop (local.set $t (local.get $s)))', '(local.set $t (local.get $c))']],
+  ['the value\'s write in a nested block', ['(block (local.set $t (local.get $s)))', '(local.set $t (local.get $c))']],
+  ['the crossed write a tee', ['(local.set $t (local.get $s))', '(drop (local.tee $t (local.get $c)))']],
+  ['the crossed write a tee inside another set', ['(local.set $t (local.get $s))', '(local.set $k (i32.trunc_sat_f64_s (local.tee $t (local.get $c))))']],
+]) test(`propagate-locals: a sunk value keeps its write of a local before the one it crosses, ${label}`, () =>
+  check(crossedWrite(shape), [['f', 14], ['f', -3], ['f', 0.5]], (s, a) => assert.equal(a.out[0][1], 28), { isStr: () => 0 }))
