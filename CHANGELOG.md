@@ -5,11 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## v5.13.9
 
 - `optimize(ast, { kept })`: what the per-function passes make of a function is kept in the caller's Map and taken by the next module that brings the same function. `keep` names the functions, `keptCheck` makes each taken tree again.
 - Names made inside a function (`$__inlN_*`, `$__tmN`, `$__ctN*`) are numbered within it: a module prints the same whatever was optimized before it.
 - `tailmerge` on a function that carried a `$__tm0` of an earlier pipeline nested a second block of that label, and its exits branched to the inner one.
+- `propagate` (`sinkSets`) keeps a sunk value's local writes ahead of the writes it crosses: a value moved into a later block wrote a local over that block's own write of it, and a read after took the earlier value.
+- `branch` keeps the value a decided `br_if` or `br_table` carries: a branch taken lost it and the module was invalid, one not taken lost the value's effects.
+- `deadset` starts a store in a branch's operand from the branch: such a store was dropped as dead where the taken branch reaches its reader.
 
 ## v5.13.8
 
