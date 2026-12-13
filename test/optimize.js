@@ -2253,6 +2253,22 @@ test('vacuum: a drop keeps only the effects under it: a tee becomes a set, an ea
   assert.equal(run(src, 'vacuum').f(), 1)
 })
 
+test('vacuum: a node that pops its operand is no value for the drop after it', () => {
+  // Reference: WebAssembly core spec, validation of instruction sequences (a `drop` pops one
+  // value, a call pushes one per result): the module is valid, and every answer is the unoptimized one.
+  const src = `(module (func $g (result i32 i32 i32 i32) (i32.const 1) (i32.const 2) (i32.const 3) (i32.const 4))
+    (func (export "first") (result i32) (local $x i32)
+      (call $g) (drop) (drop) (drop) (local.set $x)
+      (call $g) (drop) (drop) (drop) (drop)
+      (local.get $x))
+    (func (export "sum") (result i32) (i32.const 7) (i32.const 1) (i32.const 2) (i32.add) (drop)))`
+  for (const opts of [false, 'vacuum', true]) {
+    const e = run(src, opts)
+    assert.equal(e.first(), 1, `first under ${opts}`)
+    assert.equal(e.sum(), 7, `sum under ${opts}`)
+  }
+})
+
 test('vacuum: drop of memory.size (a read, not a mutator); memory.grow stays', () => {
   const src = '(module (memory 1) (func (export "f") (drop (memory.size)) (drop (memory.grow (i32.const 1)))))'
   const out = print(optimize(parse(src), 'vacuum'))

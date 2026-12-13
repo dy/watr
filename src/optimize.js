@@ -8222,10 +8222,11 @@ const vacuum = (ast) => {
         if (child === 'nop' || (Array.isArray(child) && child[0] === 'nop')) continue
         // Stack-form `EXPR drop`: a pure EXPR drops out entirely; a bare
         // `tee X V drop` keeps just the store (`set X V`) — the dropped value
-        // was the only reason it was a tee.
+        // was the only reason it was a tee. An EXPR that pops its operand makes no
+        // value of its own: of the drops a multi-value call leaves, each one stays.
         const next = node[i + 1]
         const isDrop = next === 'drop' || (Array.isArray(next) && next[0] === 'drop' && next.length === 1)
-        if (Array.isArray(child) && isDrop && isDiscardable(child)) {
+        if (Array.isArray(child) && isDrop && isDiscardable(child) && !takesStack(child)) {
           i++ // skip the drop too
           continue
         }
