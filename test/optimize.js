@@ -4555,6 +4555,21 @@ test('dedupe: canonical positional hash — merges naming clones, never operand 
   assert((txt.match(/i32\.sub/g) || []).length <= 3, 'naming clones merged')
 })
 
+test('dedupe: a local or a label named as a global, a function or a type is no other name for it', () => {
+  // each pair is alike but for the module's name it reads, which a local (a label) of the function takes too
+  const twin = (op, name) => `(func $f${name} (param $${name} i32) (result i32) (block $l${name} (br_if $l${name} (local.get $${name}))) (i32.add (local.get $${name}) (${op} $${name})))`
+  const x = run(`(module
+    (global $a i32 (i32.const 10)) (global $b i32 (i32.const 20))
+    ${twin('global.get', 'a')} ${twin('global.get', 'b')}
+    (func $c (result i32) (i32.const 30)) (func $d (result i32) (i32.const 40))
+    ${twin('call', 'c')} ${twin('call', 'd')}
+    (func (export "a") (result i32) (i32.add (call $fa (i32.const 1)) (call $fa (i32.const 2))))
+    (func (export "b") (result i32) (i32.add (call $fb (i32.const 1)) (call $fb (i32.const 2))))
+    (func (export "c") (result i32) (i32.add (call $fc (i32.const 1)) (call $fc (i32.const 2))))
+    (func (export "d") (result i32) (i32.add (call $fd (i32.const 1)) (call $fd (i32.const 2)))))`, 'dedupe')
+  assert.equal([x.a(), x.b(), x.c(), x.d()].join(), '23,43,63,83')
+})
+
 test('dedupe: defers a single-caller duplicate pair to inlineOnce instead of merging', () => {
   // helperA/helperB differ only in a param that specializeParams (spec) bakes in as
   // the same constant (7) at their one respective call site — spec then makes the

@@ -9045,6 +9045,11 @@ const foldarms = (ast) => {
 
 // ==================== DUPLICATE FUNCTION ELIMINATION ====================
 
+// The ops a name right after which is the module's own (a global, a function, a type…), whatever
+// a local or a label of the function is called: each kind has an index space of its own.
+const MODULE_REF = new Set(['global.get', 'global.set', 'call', 'return_call', 'ref.func', 'type', 'call_indirect', 'return_call_indirect', 'throw',
+  'table.get', 'table.set', 'table.size', 'table.grow', 'table.fill', 'table.copy', 'table.init', 'elem.drop', 'data.drop', 'memory.init'])
+
 /**
  * Fast structural hash for a function node, normalizing local names.
  * Uses a stack-based walk to avoid expensive JSON.stringify.
@@ -9060,9 +9065,12 @@ const hashFunc = (node, localNames) => {
       for (let i = v.length - 1; i >= 0; i--) stack.push(v[i])
       stack.push('[')
     } else if (typeof v === 'string') {
-      const t = localNames.get ? localNames.get(v) : localNames.has(v) ? '$__L' : undefined
+      const prev = parts[parts.length - 1]
+      let t = localNames.get ? localNames.get(v) : localNames.has(v) ? '$__L' : undefined
+      // a module's name that a local or a label also takes keeps its own spelling
+      if (t !== undefined && t !== 'F' && t !== '$__L' && MODULE_REF.has(prev)) t = undefined
       // a bare-numeric ref right after a local op is the same slot as its named twin
-      parts.push(t ?? ((parts[parts.length - 1] === 'local.get' || parts[parts.length - 1] === 'local.set' || parts[parts.length - 1] === 'local.tee') && v !== '' && !isNaN(v) ? 'L' + +v : v))
+      parts.push(t ?? ((prev === 'local.get' || prev === 'local.set' || prev === 'local.tee') && v !== '' && !isNaN(v) ? 'L' + +v : v))
     } else if (typeof v === 'bigint') {
       parts.push(v.toString() + 'n')
     } else if (typeof v === 'number') {
