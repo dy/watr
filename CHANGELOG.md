@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v5.13.10
+
+- `vacuum` keeps a `drop` that follows a node popping its operand: of the drops a multi-value call leaves, a pair went and the function no longer validated, or returned another result where a `return` hid the stack.
+- `dedupe` keeps a module's name (a global, a function, a type) apart from a local or a label spelled the same: two functions alike but for the global each reads merged into one.
+
 ## v5.13.9
 
 - `optimize(ast, { kept })`: what the per-function passes make of a function is kept in the caller's Map and taken by the next module that brings the same function. `keep` names the functions, `keptCheck` makes each taken tree again.
