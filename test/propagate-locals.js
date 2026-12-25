@@ -712,3 +712,38 @@ for (const [label, shape] of [
   ['the crossed write a tee inside another set', ['(local.set $t (local.get $s))', '(local.set $k (i32.trunc_sat_f64_s (local.tee $t (local.get $c))))']],
 ]) test(`propagate-locals: a sunk value keeps its write of a local before the one it crosses, ${label}`, () =>
   check(crossedWrite(shape), [['f', 14], ['f', -3], ['f', 0.5]], (s, a) => assert.equal(a.out[0][1], 28), { isStr: () => 0 }))
+
+// A branch, or a throw a handler of the function takes, leaves with the locals as they stand there. A
+// store kept back past it, or made ahead of it, is another function: `$x = 1; $x = (br_if $out) 2` lost
+// its first store, and `$a = $b` was made where `$b` was computed, ahead of the branch between the two
+// (watr 5.13.9; jz's 64-bit halves met it). Each shape is run as written, after `propagate` and after the
+// default pipeline.
+const leaving = (body, answer = '(local.get $a)', head = '') => `(module (tag $e) (global $g (export "g") (mut i32) (i32.const 0))
+  (func $h (param $x i32) (result i32) (global.set $g (i32.add (global.get $g) (i32.const 1)))
+    (if (i32.eq (local.get $x) (i32.const 7)) (then (throw $e))) (i32.add (local.get $x) (i32.const 3)))
+  (func (export "f") (param $p i32) (result i32) (local $a i32) (local $b i32) (local $c i32)
+    (local.set $a (i32.const 11)) ${head}
+    (block $out ${body})
+    (i32.add (i32.mul ${answer} (i32.const 100)) (local.get $c))))`
+const teed = '(local.set $c (i32.add (local.get $p) (local.tee $b (i32.mul (local.get $p) (i32.const 3)))))', copied = '(local.set $a (local.get $b))'
+const LEAVING = {
+  'a branch in the second of two stores': '(local.set $a (i32.const 1)) (local.set $a (block (result i32) (br_if $out (local.get $p)) (i32.const 2)))',
+  'a table of branches in the second of two stores': '(local.set $a (i32.const 1)) (local.set $a (block (result i32) (block $in (br_table $in $out (local.get $p))) (i32.const 5)))',
+  'a branch between a tee and its copy': `${teed} (br_if $out (i32.eqz (local.get $p))) ${copied}`,
+  'a branch on the tee, then its copy': `(br_if $out (i32.eqz (local.tee $b (i32.mul (local.get $p) (i32.const 3))))) ${copied}`,
+  'a throw between a tee and its copy': `(try_table (catch_all $out) (block $in ${teed} (drop (call $h (local.get $p))) ${copied} (br_if $in (local.get $c)) (local.set $c (i32.const 77))))`,
+  'a throw in the second of two stores': '(try_table (catch_all $out) (block $in (local.set $a (i32.const 1)) (local.set $a (call $h (local.get $p))) (br_if $in (local.get $p)) (local.set $c (i32.const 77))))',
+  'a handler in the second of two stores': '(local.set $a (i32.const 1)) (local.set $a (try_table (result i32) (catch_all $out) (call $h (local.get $p))))',
+}
+for (const [label, body] of Object.entries(LEAVING)) test(`propagate-locals: ${label}`, () =>
+  check(leaving(body), [0, 1, 7, 8].map(p => ['f', p])))
+
+test('propagate-locals: a store a value\'s own branches stay inside of is still dead', () => {
+  const calls = [0, 1, 7].map(p => ['f', p])
+  // the branch goes to the value's own block, where nothing reads the local
+  check(leaving('(local.set $a (i32.const 1)) (local.set $a (block $in (result i32) (drop (br_if $in (i32.const 5) (local.get $p))) (i32.const 2)))'), calls,
+    s => assert.ok(!/local\.set \$a\s+\(i32\.const 1\)/.test(s), 'the first store goes'))
+  // a return leaves no local to be read
+  check(leaving('(local.set $a (i32.const 1)) (local.set $a (if (result i32) (local.get $p) (then (return (i32.const 9))) (else (i32.const 2))))'), calls,
+    s => assert.ok(!/local\.set \$a\s+\(i32\.const 1\)/.test(s), 'the first store goes'))
+})

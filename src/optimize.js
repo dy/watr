@@ -4610,11 +4610,12 @@ const sinkIntoBranch = (scope, params, counts) => {
  * (branch-free) sibling statements: rename that tee's target to $A and drop the copy.
  * Sound when — $B is a non-param written exactly once (that tee) and read exactly
  * once (this copy, so nothing survives $B's name afterward); the scan never crosses
- * a statement containing a conditional/loop (a tee inside one wouldn't dominate);
+ * a statement containing a conditional/loop (a tee inside one wouldn't dominate),
+ * nor one control may leave (where it goes, $A holds what it held ahead of the copy);
  * and NOTHING between the tee and the copy touches $A — including the tee's own
  * statement (an $A operand evaluated after the tee would read the renamed write).
  */
-const mergeCopyThroughTee = (scope, params, counts) => {
+const mergeCopyThroughTee = (scope, params, counts, inTry = false) => {
   let changed = false
   for (let i = 1; i < scope.length; i++) {
     const st = scope[i]
@@ -4628,7 +4629,7 @@ const mergeCopyThroughTee = (scope, params, counts) => {
     let teeNode = null
     for (let j = i - 1; j >= 1 && j >= i - 5; j--) {
       const prev = scope[j]
-      if (!Array.isArray(prev) || hasConditional(prev)) break
+      if (!Array.isArray(prev) || hasConditional(prev) || mayLeave(prev, inTry)) break
       let touchesA = false, tee = null
       walkN(prev, n => {
         if (!Array.isArray(n)) return
@@ -4731,10 +4732,8 @@ const sinkSets = (funcNode, params, useCounts, inTry = false) => {
     // value reads memory they must not write memory or call out.
     // (vLocals: the locals the value reads, a tee among them; vWrites: those it sets or tees)
     const vLocals = new Set(), vWrites = new Set(), vGlobals = new Set()
-    let vExit = false
     const vScan = (n) => {
       const op = n[0]
-      if (typeof op === 'string' && (SCHED_BRANCH.has(op) || op.startsWith('br_on_'))) vExit = true
       if ((op === 'local.set' || op === 'local.tee') && typeof n[1] === 'string') vWrites.add(n[1])
       if ((op === 'local.get' || op === 'local.tee') && typeof n[1] === 'string') vLocals.add(n[1])
       else if (op === 'global.get' && typeof n[1] === 'string') vGlobals.add(n[1])
@@ -4796,7 +4795,7 @@ const sinkSets = (funcNode, params, useCounts, inTry = false) => {
         if (hit && state.writes.size && (state.writes.has(name) || [...vLocals, ...vWrites].some(x => state.writes.has(x)))) hit = null
         // An exit can expose caller locals without reading them in the value:
         // a bailout or handler observes writes that originally had not run yet.
-        if (hit && state.writes.size && (vExit || inTry && mayThrow(val))) hit = null
+        if (hit && state.writes.size && mayLeave(val, inTry)) hit = null
         break
       }
       // a PURE value crosses on interference rules alone; a summarized call-valued
@@ -5145,8 +5144,8 @@ const eliminateAdjacentDeadStores = (funcNode, params, inTry = false) => {
     let reads = false
     walkN(b[2], n => { if (Array.isArray(n) && (n[0] === 'local.get' || n[0] === 'local.tee') && n[1] === a[1]) reads = true })
     if (reads) continue
-    // in a try_table's body, a throw from b's value lands in a handler that may read a's value
-    if (inTry && mayThrow(b[2])) continue
+    // a's value is read where a branch out of b's value goes, or a throw's handler
+    if (mayLeave(b[2], inTry)) continue
     cntSub(a)
     funcNode.splice(i, 1); changed = true; i--
   }
@@ -6550,6 +6549,21 @@ const mayThrow = (n) => {
   walkN(n, c => { if (Array.isArray(c) && (THROWS.has(c[0]) || CALLS.has(c[0]))) r = true })
   return r
 }
+/** Whether control may leave `n` for a place in this function that reads its locals: by a
+ *  branch to a label outside it (a numeric one, or a flat token's, counts as one), or by a
+ *  throw where a handler stands around it (`inTry`). */
+const mayLeave = (n, inTry = false) => {
+  const walk = (n, own) => {
+    if (!Array.isArray(n)) return typeof n === 'string' && (IMM[n] === 'labelidx' || n === 'br_table' || n.startsWith('br_on_'))
+    const op = n[0], at = op === 'catch' || op === 'catch_ref' ? 2 : 1
+    if (op === 'br' || op === 'br_if' || op === 'br_table' || CATCHES.has(op) || typeof op === 'string' && op.startsWith('br_on_'))
+      for (let i = at; i < n.length && !Array.isArray(n[i]) && (i === at || op === 'br_table'); i++) if (!own.includes(n[i])) return true
+    const inner = (isBranchScope(op) || op === 'try_table' || op === 'try') && typeof n[1] === 'string' && n[1][0] === '$' ? [...own, n[1]] : own
+    // (a handler's label stands outside its own try_table)
+    return n.some((c, i) => i > 0 && walk(c, Array.isArray(c) && CATCHES.has(c[0]) ? own : inner))
+  }
+  return inTry && mayThrow(n) || walk(n, [])
+}
 /** The scopes of `funcNode` inside a try_table with a handler (or a legacy try):
  *  a throw there lands in this function with every local live. */
 const tryScopes = (funcNode) => {
@@ -6704,7 +6718,7 @@ const propagate = (ast) => {
         cntOracle(funcNode, 'deadThroughLoop')
         if (commuteForSink(scope)) { progressed = true; cntOracle(funcNode, 'commuteForSink') }
         if (sinkIntoBranch(scope, params, counts)) { progressed = true; cntOracle(funcNode, 'sinkIntoBranch') }
-        if (mergeCopyThroughTee(scope, params, counts)) { progressed = true; cntOracle(funcNode, 'mergeCopyThroughTee') }
+        if (mergeCopyThroughTee(scope, params, counts, inTry?.has(scope))) { progressed = true; cntOracle(funcNode, 'mergeCopyThroughTee') }
         if (sinkSets(scope, params, counts, inTry?.has(scope))) { progressed = true; cntOracle(funcNode, 'sinkSets') }
         if (eliminateDeadStores(scope, params, counts)) { progressed = true; cntOracle(funcNode, 'eliminateDeadStores') }
         if (eliminateAdjacentDeadStores(scope, params, inTry?.has(scope))) { progressed = true; cntOracle(funcNode, 'adjacentDSE') }

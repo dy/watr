@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `vacuum` keeps a `drop` that follows a node popping its operand: of the drops a multi-value call leaves, a pair went and the function no longer validated, or returned another result where a `return` hid the stack.
 - `dedupe` keeps a module's name (a global, a function, a type) apart from a local or a label spelled the same: two functions alike but for the global each reads merged into one.
+- `propagate` keeps a store that a branch, or a throw a handler takes, leaves with: `$x = 1; $x = (br_if $out) 2` lost its first store, and `$a = $b` was made where `$b` is computed, ahead of the branch between the two.
 
 ## v5.13.9
 
