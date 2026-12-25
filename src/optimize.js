@@ -8827,7 +8827,7 @@ const unbranch = (ast) => {
  * trade `br_if`→`if`). Safe only when:
  *  - the block contains nothing but the loop (plus optional `type` slot),
  *  - block / loop are void (no result),
- *  - $A is never targeted from within body (only the head `br_if` uses it).
+ *  - $A is never targeted from within body or cond (only the head `br_if` uses it).
  *
  * @param {Array} ast
  * @returns {Array}
@@ -8863,7 +8863,7 @@ const loopify = (ast) => {
     if (!Array.isArray(head) || head[0] !== 'br_if' || head[1] !== label || head.length !== 3) return
     if (!Array.isArray(tail) || tail[0] !== 'br' || tail[1] !== loopLabel || tail.length !== 2) return
     const inner = body.slice(1, -1)
-    if (targetsLabel(inner, label)) return
+    if (targetsLabel([head[2], ...inner], label)) return
 
     // br_if exits when `cond` is non-zero — `if`'s then-arm runs when its
     // condition is non-zero. So the if-condition is the negation. Strip a

@@ -2680,6 +2680,22 @@ test('loopify: keeps loop when block label re-used inside body', () => {
   assert(src.includes('block'), 'inner br_if to $exit blocks loopify')
 })
 
+test('loopify: keeps the block its own exit test branches out of', () => {
+  // the block's label stood in the condition alone, and the loop made of it branched to no label
+  const wat = `(module (func (export "f") (param $n i32) (result i32)
+    (local $i i32)
+    (block $exit (loop $continue
+      (br_if $exit (i32.eqz (block (result i32) (br_if $exit (i32.gt_s (local.get $i) (i32.const 3))) (local.get $n))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (br $continue)))
+    (local.get $i)))`
+  for (const options of ['loopify', true, 'size']) {
+    const { f } = new WebAssembly.Instance(new WebAssembly.Module(compile(print(optimize(parse(wat), options))))).exports
+    assert.deepEqual([0, 2, 9].map(n => f(n)), [0, 2, 4])
+  }
+})
+
 test('loopify: skips when block contains more than the loop', () => {
   const wat = `(module (func (param i32)
     (block $exit
