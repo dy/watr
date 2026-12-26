@@ -9087,7 +9087,14 @@ const dedupTypes = (ast) => {
 
 // Share the encoder's byte codec: literal UTF-8 and Unicode escapes must occupy
 // exactly the same bytes when computing offsets, trimming and merging data.
-const parseDataString = value => typeof value === 'string' && value[0] === '"' ? parseString(value) : []
+// packData asks for a segment's bytes at each of its steps: it holds them over a call. Read, not written.
+let PARSED = null
+const parseDataString = value => {
+  if (typeof value !== 'string' || value[0] !== '"') return []
+  let bytes = PARSED.get(value)
+  if (bytes === undefined) PARSED.set(value, bytes = parseString(value))
+  return bytes
+}
 
 /** Encode a plain byte array as a WAT data string literal; `end` bounds the bytes.
  *  (`b` comes from a plain-array element read, i.e. an untyped receiver — the
@@ -9218,7 +9225,7 @@ const mergeDataSegments = (a, b) => {
 
   if (aContent.length === 1 && bContent.length === 1 &&
       typeof aContent[0] === 'string' && typeof bContent[0] === 'string') {
-    const aBytes = parseDataString(aContent[0])
+    const aBytes = parseDataString(aContent[0]).slice()
     const bBytes = parseDataString(bContent[0])
     for (let i = 0; i < bBytes.length; i++) aBytes.push(bBytes[i])
     a.length = aIdx
@@ -9238,6 +9245,12 @@ const mergeDataSegments = (a, b) => {
  */
 const packData = (ast) => {
   if (!Array.isArray(ast) || ast[0] !== 'module') return ast
+  PARSED = new Map()
+  ast = packSegments(ast)
+  PARSED = null
+  return ast
+}
+const packSegments = (ast) => {
 
   // Trim trailing zeros. Wasm zero-fills a module-DEFINED memory, so a segment's
   // trailing zero run restates the default — but ONLY under fences (each refuted

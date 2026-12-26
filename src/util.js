@@ -61,6 +61,7 @@ const tdec = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 /** UTF-8 encode a JS string to a plain byte array */
 export const utf8 = s => [...tenc.encode(s)]
 const escape = { n: 10, r: 13, t: 9, '"': 34, "'": 39, '\\': 92 }
+const hexDigit = c => c >= 48 && c < 58 ? c - 48 : c >= 97 && c < 103 ? c - 87 : c >= 65 && c < 71 ? c - 55 : -1
 
 
 /**
@@ -72,42 +73,44 @@ const escape = { n: 10, r: 13, t: 9, '"': 34, "'": 39, '\\': 92 }
  * @returns {number[]} Byte array with valueOf() method
  */
 export const str = s => {
-  let bytes = [], i = 1, code, c, buf = [] // i=1 to skip opening quote
-
+  const bytes = [], end = s.length - 1 // inside the quotes
+  let wide = '' // characters past ASCII in a row: one may take two code units, so they are encoded together
   const commit = () => {
-    if (!buf.length) return
-    const encoded = tenc.encode(buf.join(''))
+    const encoded = tenc.encode(wide)
     for (let j = 0; j < encoded.length; j++) bytes.push(encoded[j])
-    buf.length = 0
+    wide = ''
   }
 
-  while (i < s.length - 1) { // -1 to skip closing quote
-    c = s[i++], code = null
-
-    if (c === '\\') {
-      if (i >= s.length - 1) err('Unterminated string escape')
+  for (let i = 1; i < end;) {
+    let code = s.charCodeAt(i++)
+    if (code > 127) { wide += s[i - 1]; continue }
+    if (code === 92) {
+      if (i >= end) err('Unterminated string escape')
       // \u{abcd}
       if (s[i] === 'u') {
-        const end = s.indexOf('}', i + 2), digits = s.slice(i + 2, end)
-        if (s[i + 1] !== '{' || end < 0 || !/^[0-9a-fA-F]+$/.test(digits)) err('Invalid Unicode escape')
+        const close = s.indexOf('}', i + 2), digits = s.slice(i + 2, close)
+        if (s[i + 1] !== '{' || close < 0 || !/^[0-9a-fA-F]+$/.test(digits)) err('Invalid Unicode escape')
         const point = parseInt(digits, 16)
         if (point > 0x10ffff || point >= 0xd800 && point <= 0xdfff) err('Invalid Unicode escape')
-        c = String.fromCodePoint(point)
-        i = end + 1
+        wide += String.fromCodePoint(point)
+        i = close + 1
+        continue
       }
       // \n, \t, \r
-      else if (escape[s[i]]) code = escape[s[i++]]
+      code = escape[s[i]]
+      if (code) i++
       // \00 - raw bytes
       else {
-        const digits = s.slice(i, i + 2)
-        if (!/^[0-9a-fA-F]{2}$/.test(digits)) err('Invalid byte escape')
-        code = parseInt(digits, 16)
+        const hi = hexDigit(s.charCodeAt(i)), lo = hexDigit(s.charCodeAt(i + 1))
+        if (hi < 0 || lo < 0) err('Invalid byte escape')
+        code = hi * 16 + lo
         i += 2
       }
     }
-    code != null ? (commit(), bytes.push(code)) : buf.push(c)
+    if (wide) commit()
+    bytes.push(code)
   }
-  commit()
+  if (wide) commit()
 
   bytes.valueOf = () => s
   return bytes
