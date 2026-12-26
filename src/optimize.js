@@ -7412,20 +7412,21 @@ const inlineOnce = (ast, { pin = EMPTY_SET } = {}) => {
   // Splicing one callee into its lone caller MOVES the callee's own calls — the
   // module-wide counts are unchanged except the dissolved call itself, so the
   // maps are maintained incrementally instead of re-walked per round.
-  const funcs = ast.filter(n => Array.isArray(n) && n[0] === 'func')
   const funcByName = new Map()
-  for (const n of funcs) if (typeof n[1] === 'string') funcByName.set(n[1], n)
-  const callRefs = new Map(), otherRef = new Set()
-  const countRefs = (n) => {
-    if (!Array.isArray(n)) return
+  for (const n of ast) if (Array.isArray(n) && n[0] === 'func' && typeof n[1] === 'string') funcByName.set(n[1], n)
+  // `callerOf`: the function a call was last seen in, the one that holds it where there is one.
+  const callRefs = new Map(), otherRef = new Set(), callerOf = new Map()
+  const countRefs = (n, fn) => {
     const op = n[0]
-    if (op === 'call' && typeof n[1] === 'string') callRefs.set(n[1], (callRefs.get(n[1]) || 0) + 1)
+    if (op === 'call' && typeof n[1] === 'string') { callRefs.set(n[1], (callRefs.get(n[1]) || 0) + 1); callerOf.set(n[1], fn) }
     else if (op === 'return_call' && typeof n[1] === 'string') otherRef.add(n[1])
-    for (let i = 1; i < n.length; i++) countRefs(n[i])
+    for (let i = 1; i < n.length; i++) if (Array.isArray(n[i])) countRefs(n[i], fn)
   }
-  countRefs(ast)
+  for (const n of ast) if (Array.isArray(n)) countRefs(n, n[0] === 'func' ? n : null)
   const pinned = inlBuildPinned(ast)
   // a func may carry its own (export "name") — the signature scan below rejects those too
+  // The callees that cannot be spliced, until a splice into them asks again.
+  const refused = new Set()
 
   for (let round = 0; round < MAX_INLINE_ROUNDS; round++) {
 
@@ -7437,13 +7438,11 @@ const inlineOnce = (ast, { pin = EMPTY_SET } = {}) => {
       // Caller-pinned functions stay intact: inlining a single-caller helper would dissolve the
       // call node, and a consumer may rely on it surviving (e.g. jz pins the scalar transcendentals
       // its auto-vectorizer later rewrites to f64x2 mirrors). The policy lives with the caller.
-      if (pin.has(name)) continue
-      if (callsSelf(fn, name)) continue
-      const p = inlParse(fn)
-      if (!p) continue
-      let bad = false
-      for (let i = bodyStart(fn); i < fn.length; i++) if (unsafe(fn[i])) { bad = true; break }
-      if (bad) continue
+      if (pin.has(name) || refused.has(name)) continue
+      const p = callsSelf(fn, name) ? null : inlParse(fn)
+      let bad = !p
+      for (let i = bodyStart(fn); !bad && i < fn.length; i++) bad = unsafe(fn[i])
+      if (bad) { refused.add(name); continue }
       calleeName = name; parsed = p; break
     }
     if (!calleeName) break
@@ -7454,10 +7453,9 @@ const inlineOnce = (ast, { pin = EMPTY_SET } = {}) => {
 
     // Splice into the (unique) caller (which may be an anonymous exported func).
     let done = false, decls = []
-    for (const fn of funcs) {
-      if (fn === callee || done) continue
-      const start = bodyStart(fn)
-      for (let i = start; i < fn.length; i++) {
+    const fn = callerOf.get(calleeName)
+    if (fn && fn !== callee) {
+      for (let i = bodyStart(fn); i < fn.length; i++) {
         const replaced = walkPostN(fn[i], (n) => {
           if (done || !Array.isArray(n) || n[0] !== 'call' || n[1] !== calleeName) return
           const args = n.slice(2)
@@ -7473,7 +7471,6 @@ const inlineOnce = (ast, { pin = EMPTY_SET } = {}) => {
           break
         }
       }
-      if (done) break
     }
     if (!done) break  // call site not found inside a func body — give up
 
@@ -7481,8 +7478,8 @@ const inlineOnce = (ast, { pin = EMPTY_SET } = {}) => {
     if (idx >= 0) ast.splice(idx, 1)
     funcByName.delete(calleeName)
     callRefs.delete(calleeName)
-    const fi = funcs.indexOf(callee)
-    if (fi >= 0) funcs.splice(fi, 1)
+    refused.delete(fn[1])
+    for (const [name, at] of callerOf) if (at === callee) callerOf.set(name, fn)
   }
 
   return ast
@@ -8871,11 +8868,31 @@ const dedupe = (ast, { pin = EMPTY_SET } = {}) => {
   const funcByName = new Map()
   const redirects = new Map()  // duplicate $name → canonical $name
 
-  for (const node of ast.slice(1)) {
+  // Twins have as many nodes and as many tokens; most functions share that with no other,
+  // and only those that do are spelled out.
+  const shape = (n) => {
+    if (n[0] === 'export') return 0
+    let c = 0x400000 + n.length
+    for (let i = 1; i < n.length; i++) if (Array.isArray(n[i])) c += shape(n[i])
+    return c
+  }
+  const shapes = new Map()
+  for (const node of ast) {
     if (!Array.isArray(node) || node[0] !== 'func') continue
     const name = typeof node[1] === 'string' && node[1][0] === '$' ? node[1] : null
     if (!name) continue
     funcByName.set(name, node)
+    let key = 0
+    for (let i = 2; i < node.length; i++) {
+      const c = node[i]
+      key += !Array.isArray(c) ? 1 : c[0] === 'param' || c[0] === 'local' ? 0 : shape(c)
+    }
+    const same = shapes.get(key)
+    if (same) same.push(name); else shapes.set(key, [name])
+  }
+
+  for (const same of shapes.values()) if (same.length > 1) for (const name of same) {
+    const node = funcByName.get(name)
 
     // Canonical positional identity: params/locals map to their INDEX ('L0', 'L1'…
     // — bare-numeric refs land on the same tokens), labels to first-occurrence
@@ -9296,18 +9313,10 @@ const packData = (ast) => {
   // instruction references data indices (splitting renumbers segments) and no
   // memory is imported (an import's pre-existing bytes must be overwritten, not
   // skipped). Named segments are left whole (a name implies index identity).
-  let refsData = false, importedMem = false
-  walk(ast, n => {
-    const op = Array.isArray(n) ? n[0] : n
-    if (op === 'memory.init' || op === 'data.drop' || op === 'array.new_data' || op === 'array.init_data') refsData = true
-    if (!Array.isArray(n)) return
-    if ((op === 'import' || op === 'memory') && n.some(s => Array.isArray(s) && (s[0] === 'memory' || s[0] === 'import'))) importedMem = true
-  })
-  if (refsData || importedMem) return ast
-
   // splitting drops zero runs — same zero-assumption fences as the trim above
   const fence = zeroFence(ast)
   const out = []
+  let split = false
   for (const node of ast) {
     if (!Array.isArray(node) || node[0] !== 'data' || (typeof node[1] === 'string' && node[1][0] === '$')) { out.push(node); continue }
     if (!fence || !segSafe(fence, node)) { out.push(node); continue }
@@ -9333,14 +9342,23 @@ const packData = (ast) => {
       if (j - i > segCost || j >= bytes.length) pieces.push([s, i]), s = -1
       i = j - 1
     }
-    if (!pieces.length) continue // all zeros — segment is a no-op, drop it
     if (pieces.length === 1 && pieces[0][0] === 0 && pieces[0][1] === bytes.length) { out.push(node); continue }
+    split = true // (no pieces: all zeros, a segment that does nothing, dropped)
     for (const [ps, pe] of pieces) {
       const head = mem ? ['data', mem] : ['data']
       out.push([...head, [off[0], String(base + ps)], encodeDataString(bytes.slice(ps), pe - ps)])
     }
   }
-  return out
+  // (a walk of the module, taken where there is a segment to split)
+  if (!split) return ast
+  let whole = false
+  walk(ast, n => {
+    const op = Array.isArray(n) ? n[0] : n
+    if (op === 'memory.init' || op === 'data.drop' || op === 'array.new_data' || op === 'array.init_data') whole = true
+    if (!Array.isArray(n)) return
+    if ((op === 'import' || op === 'memory') && n.some(s => Array.isArray(s) && (s[0] === 'memory' || s[0] === 'import'))) whole = true
+  })
+  return whole ? ast : out
 }
 
 // ==================== IMPORT FIELD MINIFICATION ====================
