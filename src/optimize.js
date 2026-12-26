@@ -2981,7 +2981,8 @@ const IMPURE_OPS = new Set([
 const IMPURE_SUBSTRINGS = ['.store', 'memory.', '.atomic.']
 /** `memory.size` is a read like a load — no effect, no trap — and `readsMemory` already
  * orders it against `memory.grow`; the `memory.` substring is for the mutators. */
-const impureOp = (op) => IMPURE_OPS.has(op) || (op !== 'memory.size' && IMPURE_SUBSTRINGS.some(s => op.includes(s)))
+const impureOf = (op) => IMPURE_OPS.has(op) || (op !== 'memory.size' && IMPURE_SUBSTRINGS.some(s => op.includes(s)))
+const impureOp = (op) => { const b = OP_BITS.get(op); return b === undefined ? impureOf(op) : (b & IMPURE) !== 0 }
 
 /**
  * Pure means: no side effects, no traps we care about, no control flow.
@@ -3007,8 +3008,9 @@ const isPure = (node) => {
 const isLoad = (op) => op.includes('.load')
 
 /** Writes memory or a table. */
-export const isMemWrite = (op) => op.includes('.store') || op === 'memory.copy' || op === 'memory.fill' || op === 'memory.init' || op === 'memory.grow' ||
+const memWriteOf = (op) => op.includes('.store') || op === 'memory.copy' || op === 'memory.fill' || op === 'memory.init' || op === 'memory.grow' ||
   (op.includes('.atomic.') && !op.endsWith('.load')) || op === 'table.set' || op === 'table.grow' || op === 'table.fill' || op === 'table.copy' || op === 'table.init'
+export const isMemWrite = (op) => { const b = OP_BITS.get(op); return b === undefined ? memWriteOf(op) : (b & WRITES) !== 0 }
 
 const TRAP_OPS = new Set(['unreachable', 'ref.as_non_null', 'ref.cast', 'table.get',
   'struct.get', 'struct.get_s', 'struct.get_u', 'array.get', 'array.get_s', 'array.get_u', 'array.len'])
@@ -3811,8 +3813,18 @@ const countLocalUses = (node) => tallyLocals(node, new Map(), 1)
 // sub-pass and throws on divergence. The process guard keeps the debug switch
 // out of browser and self-host wasm builds.
 let CNT = null, CNT_FN = null
-const cntSub = (node) => { if (CNT) tallyLocals(node, CNT, -1) }
-const cntAdd = (node) => { if (CNT) tallyLocals(node, CNT, 1) }
+// Whether some local is teed and never read, null while the counts have moved since it was asked.
+let CNT_UNREAD = null
+const cntSub = (node) => { if (CNT) { tallyLocals(node, CNT, -1); CNT_UNREAD = null } }
+const cntAdd = (node) => { if (CNT) { tallyLocals(node, CNT, 1); CNT_UNREAD = null } }
+const cntUntee = (name) => { const c = CNT?.get(name); if (c) { c.tees--; CNT_UNREAD = null } }
+const unreadTee = (counts) => {
+  if (counts === CNT && CNT_UNREAD !== null) return CNT_UNREAD
+  let found = false
+  for (const c of counts.values()) if (c.tees > 0 && c.gets === 0) { found = true; break }
+  if (counts === CNT) CNT_UNREAD = found
+  return found
+}
 const cntOracle = (funcNode, site) => {
   if (!CNT || typeof process === 'undefined' || !process.env?.WATR_CNT_ORACLE) return
   const fresh = countLocalUses(funcNode)
@@ -3858,6 +3870,10 @@ const isLocalCopy = (val, dest) =>
  *  reassigned between copy and use) is enforced by the same purgeRefs/branch-clear
  *  machinery that guards every tracked value. */
 const canSubst = (k) => (k.pure && k.singleUse) || isTinyConst(k.val) || k.copy
+
+/** Can this value fold with others to a constant, through constantExpr? One that neither can
+ *  nor may be substituted is not worth tracking. */
+const mayFold = (val) => Array.isArray(val) && (val[0] === 'local.get' || !!FOLDABLE[val[0]] || !!getConst(val))
 
 /** Drop tracked values that read `$name`: rewriting `$name` makes them stale. */
 const purgeRefs = (known, name) => {
@@ -4072,7 +4088,7 @@ const substGets = (node, known, d = 0) => {
       }
     }
   }
-  if (isBranchScope(op)) {
+  if (inner.size && isBranchScope(op)) {
     let cloned = null
     // Direct recursion instead of walk(): fires on EVERY branch-scope node entered
     // (if/loop/block/then/else) — profiled as substGets's single hottest traversal,
@@ -4242,6 +4258,8 @@ const forwardPropagate = (funcNode, params, useCounts) => {
     const op = instr[0]
 
     if (op === 'param' || op === 'result' || op === 'local' || op === 'type' || op === 'export') continue
+    // Nothing is tracked: nothing to substitute here, and nothing for this statement to make stale.
+    if (known.size === 0 && !((op === 'local.set' || op === 'local.tee') && instr.length === 3 && typeof instr[1] === 'string')) continue
 
     // Track local.set / local.tee values (tee writes too — its result also leaves
     // the value on the stack but the local is updated identically to set).
@@ -4249,34 +4267,36 @@ const forwardPropagate = (funcNode, params, useCounts) => {
       // substGets returns its argument unchanged unless the whole subtree
       // resolves to a substitution (bare `(local.get $x)` root case) — assign
       // back so the bare-RHS pattern actually propagates.
-      SW.length = 0; SW_MEM = 0; SW_EXT = 0
-      const sr = substGets(instr[2], known, 1)
-      if (sr !== instr[2]) { cntSub(instr[2]); cntAdd(sr); instr[2] = sr; changed = true }
-      // Nested `local.set`/`local.tee` inside the RHS already ran when the next
-      // statement begins — drop tracked values that read those locals, else a
-      // later `local.get` substitutes a stale expression (e.g. `$ptr`'s
-      // `(local.get $ai0)` after a nested `(local.tee $ai0 …)` overwrites it).
-      // The RHS's writes are the SW log substGets just filled — no re-walk.
-      for (const w of SW) {
-        if (w.charCodeAt(0) === 0) purgeGlobalRefs(known, w.slice(2))
-        else { known.delete(w); purgeRefs(known, w) }
+      if (known.size) {
+        SW.length = 0; SW_MEM = 0; SW_EXT = 0
+        const sr = substGets(instr[2], known, 1)
+        if (sr !== instr[2]) { cntSub(instr[2]); cntAdd(sr); instr[2] = sr; changed = true }
+        // Nested `local.set`/`local.tee` inside the RHS already ran when the next
+        // statement begins — drop tracked values that read those locals, else a
+        // later `local.get` substitutes a stale expression (e.g. `$ptr`'s
+        // `(local.get $ai0)` after a nested `(local.tee $ai0 …)` overwrites it).
+        // The RHS's writes are the SW log substGets just filled — no re-walk.
+        for (const w of SW) {
+          if (w.charCodeAt(0) === 0) purgeGlobalRefs(known, w.slice(2))
+          else { known.delete(w); purgeRefs(known, w) }
+        }
+        purgeRefs(known, instr[1]) // entries that read this local just went stale
+        // Any tracked value whose RHS reads memory must be invalidated by the
+        // RHS itself if it writes memory (rare — only via nested store/copy/etc.,
+        // which would also pass through the post-statement purge below); one
+        // whose RHS reads callable state, by a call nested in this RHS.
+        if (SW_MEM) purgeMem(known)
+        if (SW_EXT) purgeExt(known)
       }
-      const uses = getUseCount(instr[1])
-      purgeRefs(known, instr[1]) // entries that read this local just went stale
-      // Any tracked value whose RHS reads memory must be invalidated by the
-      // RHS itself if it writes memory (rare — only via nested store/copy/etc.,
-      // which would also pass through the post-statement purge below); one
-      // whose RHS reads callable state, by a call nested in this RHS.
-      if (SW_MEM) purgeMem(known)
-      if (SW_EXT) purgeExt(known)
+      const uses = getUseCount(instr[1]), pure = isPure(instr[2])
+      const singleUse = uses.gets <= 1 && uses.sets <= 1 && uses.tees === 0, copy = isLocalCopy(instr[2], instr[1])
+      if (!((pure && singleUse) || copy || isTinyConst(instr[2]) || mayFold(instr[2]))) { known.delete(instr[1]); continue }
       const facts = scanVal(instr[2])
       known.set(instr[1], {
-        val: instr[2], pure: isPure(instr[2]),
+        val: instr[2], pure,
         refs: facts.refs, grefs: facts.grefs, readsMem: facts.mem, ext: facts.ext, trap: facts.trap,
         def: op === 'local.set' ? instr : null,
-        singleUse: uses.gets <= 1 && uses.sets <= 1 && uses.tees === 0,
-        copy: isLocalCopy(instr[2], instr[1]),
-        depth, height: facts.height
+        singleUse, copy, depth, height: facts.height
       })
       continue
     }
@@ -4682,6 +4702,44 @@ const commuteForSink = (scope) => {
   return changed
 }
 
+/** What moving a value past other code asks of it: the locals it reads (a tee among them) and
+ *  those it sets or tees, the globals it reads, its height, whether it reads memory, is pure,
+ *  may trap. `fx`: of a value impure ONLY through calls with a known read-only-ish summary,
+ *  the union of its callees' effects; null when anything unsummarizable makes it opaque. */
+const valueFacts = (val) => {
+  const locals = new Set(), writes = new Set(), globals = new Set()
+  const scan = (n) => {
+    const op = n[0]
+    if ((op === 'local.set' || op === 'local.tee') && typeof n[1] === 'string') writes.add(n[1])
+    if ((op === 'local.get' || op === 'local.tee') && typeof n[1] === 'string') locals.add(n[1])
+    else if (op === 'global.get' && typeof n[1] === 'string') globals.add(n[1])
+    let h = 0
+    for (let k = 0; k < n.length; k++) if (Array.isArray(n[k])) { const c = scan(n[k]); if (c > h) h = c }
+    return h + 1
+  }
+  const height = scan(val), pure = isPure(val)
+  let fx = null
+  if (!pure) {
+    const u = { wMem: false, rMem: false, wGlob: new Set(), rGlob: new Set() }
+    const opaque = (n) => {
+      const o = n[0]
+      if (typeof o !== 'string') return true
+      if (o === 'call' || o === 'return_call') {
+        const e = callFx(n)
+        if (!e) return true
+        u.wMem ||= e.wMem; u.rMem ||= e.rMem
+        for (const g of e.wGlob) u.wGlob.add(g)
+        for (const g of e.rGlob) u.rGlob.add(g)
+      }
+      else if (impureOp(o)) return true
+      for (let k = 1; k < n.length; k++) if (Array.isArray(n[k]) && opaque(n[k])) return true
+      return false
+    }
+    if (!opaque(val)) fx = u
+  }
+  return { locals, writes, globals, height, pure, mem: readsMemory(val), trap: hasTrap(val), fx }
+}
+
 const sinkSets = (funcNode, params, useCounts, inTry = false) => {
   let changed = false
 
@@ -4725,98 +4783,70 @@ const sinkSets = (funcNode, params, useCounts, inTry = false) => {
     const name = setNode[1]
     if (typeof name !== 'string') continue // params sink like locals: past this set the argument value is dead
     const val = setNode[2]
+    const uses = useCounts.get(name)
+    if (!uses || uses.gets === 0) continue // no read to land at
     // The landing site is the statement that first touches $name — a PURE value may
     // cross up to a few non-interfering statements to reach it (bounded lookahead:
     // the win class is near-adjacent; unbounded scans cost quadratic time for
     // nothing). Crossed statements must not write the value's inputs, and when the
     // value reads memory they must not write memory or call out.
-    // (vLocals: the locals the value reads, a tee among them; vWrites: those it sets or tees)
-    const vLocals = new Set(), vWrites = new Set(), vGlobals = new Set()
-    const vScan = (n) => {
-      const op = n[0]
-      if ((op === 'local.set' || op === 'local.tee') && typeof n[1] === 'string') vWrites.add(n[1])
-      if ((op === 'local.get' || op === 'local.tee') && typeof n[1] === 'string') vLocals.add(n[1])
-      else if (op === 'global.get' && typeof n[1] === 'string') vGlobals.add(n[1])
-      let h = 0
-      for (let k = 0; k < n.length; k++) if (Array.isArray(n[k])) { const c = vScan(n[k]); if (c > h) h = c }
-      return h + 1
-    }
-    const vHeight = vScan(val)
-    const vMem = readsMemory(val)
-    const vPure = isPure(val)
-    // A pure value that can trap (div/rem/trunc) must not cross a store, a global
-    // write or a call: moved past them, its trap would leave their effects behind.
-    const vTrap = hasTrap(val)
-    // A value impure ONLY through calls with a known read-only-ish summary may
-    // still cross local-only statements — collect the union of callee effects,
-    // or null when anything unsummarizable makes the value opaque.
-    let vFx = null
-    if (!vPure) {
-      const u = { wMem: false, rMem: false, wGlob: new Set(), rGlob: new Set() }
-      let opaque = false
-      walkN(val, (n, parent, idx) => {
-        if (!Array.isArray(n)) { if (idx !== 0 && typeof n === 'string' && OPCODE[n] !== undefined) opaque = true; return }
-        const o = n[0]
-        if (typeof o !== 'string') { opaque = true; return }
-        if (o === 'call' || o === 'return_call') {
-          const e = callFx(n)
-          if (!e) { opaque = true; return }
-          u.wMem ||= e.wMem; u.rMem ||= e.rMem
-          for (const g of e.wGlob) u.wGlob.add(g)
-          for (const g of e.rGlob) u.rGlob.add(g)
-        }
-        else if (impureOp(o)) opaque = true
-      })
-      if (!opaque) vFx = u
-    }
-    let hit = null, skipped = null, hitJ = -1
+    // The read is looked for before anything else is asked: what the value does and what a
+    // statement does each take a walk of the whole of it, every scope inside it again at its
+    // own turn, and most values meet neither a read they could reach nor a statement they may cross.
+    let v = null, hit = null, skipped = null, hitJ = -1
     for (let j = i + 1; j < funcNode.length && j <= i + 5; j++) {
       const stmt = funcNode[j]
       if (!Array.isArray(stmt)) break // flat token — order unattributable
       const h0 = stmt[0]
       if (h0 === 'param' || h0 === 'result' || h0 === 'local' || h0 === 'type' || h0 === 'export') continue
-      const S = sinfo(stmt)
-      if (S.touch.has(name)) {
-        skipped = new Set()
+      skipped = new Set()
+      const state = { reads: false, writes: new Set() }
+      hit = h0 === 'local.get' && stmt[1] === name && stmt.length === 2
+        ? [funcNode, j, 0] : firstEvalGet(stmt, name, skipped, state)
+      if (hit) {
         hitJ = j
-        const state = { reads: false, writes: new Set() }
-        hit = stmt[0] === 'local.get' && stmt[1] === name && stmt.length === 2
-          ? [funcNode, j, 0] : firstEvalGet(stmt, name, skipped, state)
+        v ??= valueFacts(val)
         // the value, a tee around it where the local stays, lands within FORWARD_DEPTH
-        if (hit && hit[2] + vHeight + 1 > FORWARD_DEPTH) hit = null
+        if (hit[2] + v.height + 1 > FORWARD_DEPTH) hit = null
         // crossed pure subtrees may read globals/memory — an effectful value must
         // not move past them unless its summarized callees write neither
-        if (hit && state.reads && !vPure && !(vFx && !vFx.wMem && !vFx.wGlob.size)) hit = null
+        else if (state.reads && !v.pure && !(v.fx && !v.fx.wMem && !v.fx.wGlob.size)) hit = null
         // The value now evaluates after the code it crosses, and the two commute only where
         // neither writes a local the other reads or writes: a crossed write clobbers the
         // value's input or the target before its read, and of a local the value writes too it
         // becomes the earlier write, which the value's then overwrites. (The crossed reads of
         // a local the value writes: `skipped`, below.)
-        if (hit && state.writes.size && (state.writes.has(name) || [...vLocals, ...vWrites].some(x => state.writes.has(x)))) hit = null
         // An exit can expose caller locals without reading them in the value:
         // a bailout or handler observes writes that originally had not run yet.
-        if (hit && state.writes.size && mayLeave(val, inTry)) hit = null
+        else if (state.writes.size && (state.writes.has(name) || [...v.locals, ...v.writes].some(x => state.writes.has(x)) || mayLeave(val, inTry))) hit = null
         break
       }
+      // no read to land at in a statement that branches, and no crossing one
+      if (isBranchScope(h0)) break
+      v ??= valueFacts(val)
+      if (!v.pure && !v.fx) break
+      const S = sinfo(stmt)
+      if (S.touch.has(name)) break
       // a PURE value crosses on interference rules alone; a summarized call-valued
       // one additionally requires the crossed statement to be free of OBSERVABLE
       // writes and calls (the call may trap — a skipped store would be visible
       // post-trap), with reads disjoint from the callee-side writes
       // in a try_table's body a call may throw to a handler that reads the local unset
-      let bad = (!vPure && !vFx) || ((vMem || vTrap) && S.wMem) || S.flat || S.branchy ||
-        (S.calls && (inTry || vMem || vTrap || vGlobals.size)) || (vTrap && S.gSAny)
-      if (!bad) for (const x of vLocals) if (S.wL.has(x)) { bad = true; break }
-      if (!bad && S.gS.size) for (const x of vGlobals) if (S.gS.has(x)) { bad = true; break }
-      if (!bad && !vPure) {
-        bad = S.calls || S.gSAny || S.storeish || (vFx.wMem && S.loadish)
-        if (!bad && vFx.wGlob.size) for (const g of S.gG) if (vFx.wGlob.has(g)) { bad = true; break }
+      // A pure value that can trap (div/rem/trunc) must not cross a store, a global
+      // write or a call: moved past them, its trap would leave their effects behind.
+      let bad = ((v.mem || v.trap) && S.wMem) || S.flat || S.branchy ||
+        (S.calls && (inTry || v.mem || v.trap || v.globals.size)) || (v.trap && S.gSAny)
+      if (!bad) for (const x of v.locals) if (S.wL.has(x)) { bad = true; break }
+      if (!bad && S.gS.size) for (const x of v.globals) if (S.gS.has(x)) { bad = true; break }
+      if (!bad && !v.pure) {
+        bad = S.calls || S.gSAny || S.storeish || (v.fx.wMem && S.loadish)
+        if (!bad && v.fx.wGlob.size) for (const g of S.gG) if (v.fx.wGlob.has(g)) { bad = true; break }
       }
       if (bad) break
     }
     if (!hit) continue
     // the sunk value now evaluates AFTER the skipped leaves — it must not write them
-    if ([...vWrites].some(x => skipped.has(x))) continue
-    const uses = useCounts.get(name) || { gets: 0, sets: 0, tees: 0 }
+    if ([...v.writes].some(x => skipped.has(x))) continue
     // Sole set+get pair → substitute the value outright (decl dies next sweep);
     // otherwise fuse into a tee at the get site. Either way the value's evaluation
     // point is unchanged — the get was the first instruction executed after the set.
@@ -4851,51 +4881,46 @@ const sinkSets = (funcNode, params, useCounts, inTry = false) => {
  * get in stmt] or null.
  */
 const firstEvalGet = (stmt, name, skipped, state) => {
-  // Full evaluation-order scan: operands are visited left-to-right; the target get
-  // may sit at any nesting level. A completed subtree may be CROSSED (the sunk value
-  // then evaluates after it) only when it is pure and trap-free — its local reads are
-  // recorded in `skipped` (the caller verifies the value doesn't write them) and any
-  // global/memory read sets `state.reads` (the caller then requires a pure value).
+  // Operands are visited left to right; the target get may sit at any nesting level. A completed
+  // subtree may be CROSSED (the sunk value then evaluates after it) only when it is pure and
+  // trap-free, or its only effects are writes to locals (a tee, a set) over such values: its
+  // local reads are recorded in `skipped` (the caller verifies the value doesn't write them),
+  // the locals it writes in `state.writes` (the caller refuses a value reading one of them, or
+  // the target itself), and any global/memory read sets `state.reads` (the caller then requires
+  // a pure value). A subtree that may not be crossed holds the target or ends the search, so the
+  // scan goes into it, and what is asked of a statement ends at its first effect.
   // Conditionally or repeatedly (re-)entered bodies stay opaque.
-  let hit = null
-  const scan = (cur, lv) => {
-    if (hit) return true
-    if (!Array.isArray(cur)) return true
+  const writes = state?.writes
+  let cur = stmt
+  scan: for (let lv = 1; ; lv++) {
     const h = cur[0]
-    if (h === 'loop' || h === 'then' || h === 'else' || h === 'try_table') return false
+    if (h === 'loop' || h === 'then' || h === 'else' || h === 'try_table') return null
     for (let i = 1; i < cur.length; i++) {
       const c = cur[i]
       if (!Array.isArray(c)) continue // strings/numbers: immediates, labels, memargs
       const ch = c[0]
       if (ch === 'result' || ch === 'param' || ch === 'type' || ch === 'local' || ch === 'export') continue
       if (ch === 'local.get' && c.length === 2) {
-        if (c[1] === name) { hit = [cur, i, lv + 1]; return true }
+        if (c[1] === name) return [cur, i, lv]
         skipped?.add(c[1])
         continue
       }
-      let containsTarget = false
-      walkN(c, x => { if (Array.isArray(x) && x[0] === 'local.get' && x[1] === name) containsTarget = true })
-      if (containsTarget) return scan(c, lv + 1) // the target lives here — descend, same rules
-      // crossable — a pure trap-free subtree, or one whose only effects are writes to
-      // locals (a tee, a set) over such values: collect what it observes, and the locals
-      // it writes (the caller refuses a value reading one of them, or the target itself)
-      const writes = state?.writes
-      if ((isPure(c) && !hasTrap(c)) || (writes && localWritesOnly(c))) {
-        walkN(c, x => {
-          if (!Array.isArray(x)) return
-          if (x[0] === 'local.get' && typeof x[1] === 'string') skipped?.add(x[1])
-          else if ((x[0] === 'local.set' || x[0] === 'local.tee') && typeof x[1] === 'string') writes?.add(x[1])
-          else if (x[0] === 'global.get' || (typeof x[0] === 'string' && x[0].includes('.load'))) state && (state.reads = true)
-        })
-        continue
-      }
-      // first non-crossable child: the spine — descend; failure inside blocks the scan
-      return scan(c, lv + 1)
+      if (!(isDiscardable(c) || (writes && localWritesOnly(c))) || readsLocal(c, name)) { cur = c; continue scan }
+      walkN(c, x => {
+        if (!Array.isArray(x)) return
+        if (x[0] === 'local.get' && typeof x[1] === 'string') skipped?.add(x[1])
+        else if ((x[0] === 'local.set' || x[0] === 'local.tee') && typeof x[1] === 'string') writes?.add(x[1])
+        else if (x[0] === 'global.get' || (typeof x[0] === 'string' && x[0].includes('.load'))) state && (state.reads = true)
+      })
     }
-    return true
+    return null
   }
-  const ok = scan(stmt, 0)
-  return ok && hit ? hit : null
+}
+
+const readsLocal = (n, name) => {
+  if (n[0] === 'local.get' && n[1] === name) return true
+  for (let i = 1; i < n.length; i++) if (Array.isArray(n[i]) && readsLocal(n[i], name)) return true
+  return false
 }
 
 /** A subtree whose only effects are `local.set`/`local.tee` of named locals over pure,
@@ -4983,11 +5008,12 @@ const eliminateDeadStores = (funcNode, params, useCounts) => {
 
   // Dead tee (statement-level or nested): written but never read back — the value on
   // the stack is all that matters, so unwrap it (the decl dies via the unused sweep).
-  walkPostN(funcNode, n => {
+  // The counts say whether there is one to look for: each scope's walk covers every scope in it.
+  if (unreadTee(useCounts)) walkPostN(funcNode, n => {
     if (Array.isArray(n) && n[0] === 'local.tee' && n.length === 3 &&
         typeof n[1] === 'string' && getPostUseCount(n[1]).gets === 0) {
       changed = true
-      if (CNT) { const c = CNT.get(n[1]); if (c) c.tees-- }
+      cntUntee(n[1])
       return n[2]
     }
   })
@@ -5059,7 +5085,7 @@ const eliminateDeadStores = (funcNode, params, useCounts) => {
         }
         // reaching the function's end without a read is a kill too — the frame dies
         if (!unsafe) {
-          if (CNT) { const c = CNT.get(x); if (c) c.tees-- }
+          cntUntee(x)
           parent[idx] = n[2]; changed = true
         }
       }
@@ -6384,7 +6410,7 @@ const propagate = (ast) => {
     // missed-refresh bug class) goes away. The oracle flag re-derives and compares
     // after every sub-pass; the test battery runs with it on.
     foldZeroLocals(funcNode)
-    CNT = countLocalUses(funcNode)
+    CNT = countLocalUses(funcNode); CNT_UNREAD = null
     // Numeric and named references may alias the same slot. Occurrence-based
     // rewrites need one spelling per local; mixed functions remain unchanged.
     const refs = [...CNT.keys()]
@@ -6448,7 +6474,7 @@ const propagate = (ast) => {
       }
       if (!progressed) break
     }
-    CNT = null
+    CNT = CNT_UNREAD = null
     CNT_FN = null
   })
 
@@ -8658,13 +8684,17 @@ const unnest = (l) => typeof l === 'string' && l[0] === '$' ? l : +l > 0 ? +l - 
 
 /** Value-pure ops can still trap: integer division, truncation, memory/table
  *  reads and checked references. One rule serves motion and dead-value removal. */
-const trappingOp = (op) => typeof op === 'string' && (TRAP_OPS.has(op) ||
-  /\.(div|rem)_[su]$|\.trunc_f|^(i32|i64|f32|f64|v128)\.load/.test(op))
+const trapsOf = (op) => TRAP_OPS.has(op) || /\.(div|rem)_[su]$|\.trunc_f|^(i32|i64|f32|f64|v128)\.load/.test(op)
+const trappingOp = (op) => { const b = OP_BITS.get(op); return b === undefined ? typeof op === 'string' && trapsOf(op) : (b & TRAPS) !== 0 }
 const hasTrap = (n) => {
-  let t = false
-  walk(n, c => { if (trappingOp(Array.isArray(c) ? c[0] : c)) t = true })
-  return t
+  if (!Array.isArray(n)) return trappingOp(n)
+  for (let i = 0; i < n.length; i++) if (hasTrap(n[i])) return true
+  return false
 }
+// What each instruction does, read off its name once: these are asked at every node of every pass.
+const IMPURE = 1, WRITES = 2, TRAPS = 4
+const OP_BITS = new Map(Object.keys(OPCODE).map(op =>
+  [op, (impureOf(op) ? IMPURE : 0) | (memWriteOf(op) ? WRITES : 0) | (trapsOf(op) ? TRAPS : 0)]))
 /** A subtree whose evaluation can be dropped: no effect and no trap. `isPure` alone
  *  admits a trapping value (it is movable, ordered against effects by scanVal and
  *  sinkSets); discarding one would discard its trap. */
