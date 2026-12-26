@@ -5293,6 +5293,44 @@ test('deadset: a branch carrying the value reads it before it jumps', () => {
   }
 })
 
+test('deadset: a thrown value reads the local it is', () => {
+  const src = `(module (tag $e (param i32)) (func $g (param i32))
+    (func (export "f") (param $c i32) (result i32) (local $x i32)
+      (block $h (result i32) (try_table (result i32) (catch $e $h)
+        (local.set $x (i32.const 5))
+        (call $g (local.get $c))
+        (if (local.get $c) (then (local.set $x (i32.const 6))))
+        (throw $e (local.get $x))))))`
+  for (const opts of ['deadset', true]) {
+    const { f } = new WebAssembly.Instance(new WebAssembly.Module(compile(optimize(parse(src), opts)))).exports
+    assert.equal(f(0), 5); assert.equal(f(1), 6)
+  }
+})
+
+test('deadset: a store read around a loop, and by a loop inside one, stays', () => {
+  const src = `(module (func (export "f") (param $n i32) (result i32) (local $a i32) (local $b i32) (local $s i32) (local $i i32) (local $j i32)
+    (loop $L
+      (local.set $s (i32.add (i32.mul (local.get $s) (i32.const 3)) (local.get $a)))
+      (local.set $j (i32.const 0))
+      (loop $K
+        (local.set $s (i32.add (local.get $s) (local.get $b)))
+        (local.set $b (i32.const 2))
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        (br_if $K (i32.lt_s (local.get $j) (i32.const 3))))
+      (local.set $b (i32.const 7))
+      (local.set $a (i32.const 5))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $L (i32.lt_s (local.get $i) (local.get $n))))
+    (local.set $a (i32.const 9))
+    (local.get $s)))`
+  const ref = (n) => { let a = 0, b = 0, s = 0, i = 0; do { s = s * 3 + a; let j = 0; do { s += b; b = 2; j++ } while (j < 3); b = 7; a = 5; i++ } while (i < n); return s }
+  const out = optimize(parse(src), 'deadset'), text = print(out).replace(/\s+/g, ' ')
+  assert(!text.includes('(i32.const 9)'), 'the store no path reads drops')
+  for (const k of [2, 7, 5]) assert(text.includes(`(i32.const ${k}))`), `the store of ${k} stays`)
+  const { f } = new WebAssembly.Instance(new WebAssembly.Module(compile(out))).exports
+  for (const n of [1, 2, 4]) assert.equal(f(n), ref(n))
+})
+
 test('deadset: loop back-edge counts the body-top re-store as the killer', () => {
   // t zeroed at body top, read AFTER the loop → the back-edge path is killed
   // by the re-execution of the store itself, but the EXIT path reads t → keep
@@ -5387,10 +5425,8 @@ test('deadset: exception edge to a reading catch keeps the store', () => {
   assert(!out2.includes('1000000'), 'no read anywhere — the store still drops')
 })
 
-// A run of ifs is a fork each, its fall-through the scan's continuation: the scan
-// and the evaluator called each other at every one, two frames an if, and 2,500
-// guarded returns (a switch a compiler lowered) ran out of stack; 5,000 hold.
-test('deadset: a run of 5,000 ifs is scanned in a loop', () => {
+// Guarded returns side by side (a switch a compiler lowered) nest nothing: 5,000 take no more stack than one.
+test('deadset: a run of 5,000 ifs', () => {
   const N = 5000
   const ifs = Array.from({ length: N }, (_, i) => `(if (i32.eq (local.get $x) (i32.const ${i})) (then (return (i32.const ${i * 3}))))`).join('\n')
   const src = (tail) => `(module (func (export "f") (param $x i32) (result i32) (local $t i32)
@@ -5469,10 +5505,8 @@ test('cse: a run of guarded returns takes a time in the run', () => {
   assert.equal(f(3), 12); assert.equal(f(40), -1)
 })
 
-// deadset scanned from each const store what follows it: the stores in the arms of a
-// run of n ifs (a switch's cases each storing the result and a flag, the result read
-// past the run) each scanned the arms after them (2,000 arms 0.43 s, 8,000 7.1 s). A
-// local whose store took a long scan is answered by one walk backward instead.
+// A store in each arm of a run of n ifs (a switch's cases each storing the result and a flag, the result read
+// past the run): one walk of the function answers them all.
 test('deadset: the stores in a run of case arms take a time in the run', () => {
   const gen = (n) => `(module (func (export "f") (param $x i32) (result i32) (local $r i32) (local $brk i32)
     ${Array.from({ length: n }, (_, i) => `(if (i32.and (i32.eqz (local.get $brk)) (i32.le_s (local.get $x) (i32.const ${i}))) (then (local.set $r (i32.const ${i * 3})) (local.set $brk (i32.const 1))))`).join('\n')}
@@ -5484,12 +5518,8 @@ test('deadset: the stores in a run of case arms take a time in the run', () => {
   assert.equal(f(3), 9); assert.equal(f(-5), 0); assert.equal(f(5000), 0)
 })
 
-// The walk backward recursed a level of the tree a frame or two, from inside the
-// driver's own recursion down to the store: a store at the bottom of 1,000 nested
-// blocks, a long scan after it, ran out of stack there (where the scans hold
-// 1,500); jz's 300 nested trys at its default level did not compile. Past 200
-// levels the walk gives up and the scans decide.
-test('deadset: a long scan from deep in a nesting stays a scan', () => {
+// A store at the bottom of 1,000 nested blocks, read past 3,000 statements after them.
+test('deadset: a store deep in a nesting', () => {
   const n = 1000
   const src = `(module (func (export "f") (param $x i32) (result i32) (local $t i32) (local $u i32)
     ${'(block '.repeat(n)}(local.set $t (i32.const 5))${')'.repeat(n)}

@@ -6100,6 +6100,126 @@ const tailmerge = (ast) => {
   return ast
 }
 
+// ==================== DEAD CONSTANT STORE ELIMINATION ====================
+/** Drop `local.set $x (T.const k)` whose stored value can never be READ:
+ *  every path from the store reaches another WRITE of $x, a return/
+ *  unreachable, or function end before any `local.get $x`. The motivating
+ *  shape: an inliner zero-initializes its temps at loop-body top while every
+ *  read sits inside the one dispatch arm that overwrites them first — dozens
+ *  of dead stores per iteration on schema-dispatch kernels. Locals are
+ *  function-private, so calls are transparent to the analysis.
+ *
+ *  One walk of the function backward, in reverse evaluation order, carries the
+ *  set of locals some path ahead reads before it writes them, a bit a local
+ *  that has a constant store. A branch takes the set of its label (every local
+ *  where the label is unknown); a loop's label the set at its head, found by
+ *  walking the body again until it grows no more, an inner loop's kept from one
+ *  walk of the outer to the next; a store under a try_table is read where a
+ *  handler reads it, as any instruction may throw. Dropping is confluent: a
+ *  killer store that is itself dropped was proven dead by a LATER write on the
+ *  same paths, so the earlier candidate's kill transfers transitively. Runs
+ *  before coalesce — slot sharing would alias liveness across names. */
+const deadset = (ast) => {
+  const isStore = (n) => n[0] === 'local.set' && n.length === 3 && Array.isArray(n[2]) && typeof n[2][0] === 'string' && n[2][0].endsWith('.const')
+  const isLabel = (l) => typeof l === 'string' && l[0] === '$'
+  walkN(ast, (fn) => {
+    if (!Array.isArray(fn) || fn[0] !== 'func') return
+    const ids = new Map()
+    walkN(fn, (n) => { if (isStore(n) && !ids.has(n[1])) ids.set(n[1], ids.size) })
+    if (ids.size === 0) return
+    const W = (ids.size + 31) >>> 5, live = new Int32Array(W), ALL = new Int32Array(W).fill(-1)
+    let caught = new Int32Array(W)          // what the handlers around read
+    const reads = new Map()                 // store → a path reads it
+    const heads = new Map()                 // loop → what its head reads
+    const labels = [], sets = []            // the labels around, and what each reads
+    const pool = []                         // sets held by the levels of the walk, the innermost last
+    let held = 0
+    const hold = () => { if (held === pool.length) pool.push(new Int32Array(W)); const s = pool[held++]; s.set(live); return s }
+    const join = (to, s) => { for (let i = 0; i < W; i++) to[i] |= s[i] }
+    const target = (l) => { for (let i = labels.length - 1; i >= 0; i--) if (labels[i] === l) return sets[i]; return ALL }
+    // what a node that is no scope does to the set, once its operands ran
+    const effect = (n, op) => {
+      if (op === 'local.set' || op === 'local.tee') {
+        const id = ids.get(n[1])
+        if (id === undefined) return
+        const w = id >>> 5, bit = 1 << (id & 31)
+        // (a set only grows from one walk of a loop to the next: read once, read)
+        if (isStore(n) && reads.get(n) !== true) reads.set(n, ((live[w] | caught[w]) & bit) !== 0)
+        live[w] &= ~bit
+      } else if (op === 'return' || op === 'unreachable' || op === 'throw' || op === 'throw_ref' ||
+          op === 'return_call' || op === 'return_call_indirect' || op === 'return_call_ref') live.fill(0)
+      else if (op === 'br') live.set(target(n[1]))
+      else if (op === 'br_table') {
+        live.fill(0)
+        for (let i = 1; i < n.length; i++) if (!Array.isArray(n[i])) join(live, target(n[i]))
+      } else if (typeof op === 'string') {
+        if (op.startsWith('br_')) join(live, target(n[1]))
+        // (a suspension leaves to its handler's label)
+        else if (op.startsWith('resume')) for (const c of n) if (Array.isArray(c) && c[0] === 'on') join(live, target(c[2]))
+      }
+    }
+    // (one frame a level of the tree, two an `if`: a deep nesting is walked where the passes after this one still are)
+    const back = (n) => {
+      const op = n[0]
+      if (op === 'local.get') {
+        const id = ids.get(n[1])
+        if (id !== undefined) live[id >>> 5] |= 1 << (id & 31)
+        return
+      }
+      if (op === 'if') return arms(n)
+      const scope = op === 'block' || op === 'loop' || op === 'try_table', was = caught, at = held
+      let out = null, head = null
+      if (scope) {
+        out = hold()
+        if (op === 'loop') {
+          head = heads.get(n)
+          if (!head) heads.set(n, head = new Int32Array(W))
+        } else if (op === 'try_table') {
+          const own = hold()
+          own.set(was)
+          for (const c of n) if (Array.isArray(c) && typeof c[0] === 'string' && c[0].startsWith('catch')) join(own, target(c[c.length - 1]))
+          caught = own
+        }
+        labels.push(isLabel(n[1]) ? n[1] : null)
+        sets.push(head ?? out)
+      } else effect(n, op)
+      for (let more = true; more;) {
+        for (let i = n.length - 1; i > 0; i--) if (Array.isArray(n[i])) back(n[i])
+        more = false
+        if (head) for (let i = 0; i < W; i++) if (live[i] & ~head[i]) { head[i] |= live[i]; more = true }
+        if (more) live.set(out)
+      }
+      if (!scope) return
+      labels.pop()
+      sets.pop()
+      if (op === 'try_table') { join(live, caught); caught = was }
+      held = at
+    }
+    const arms = (n) => {
+      const at = held, out = hold(), label = isLabel(n[1]) ? n[1] : null
+      let first = null, seen = 0            // what the first arm reads; an arm not written reads what follows
+      for (let j = 1; j < n.length; j++) {
+        const arm = n[j]
+        if (!Array.isArray(arm) || arm[0] !== 'then' && arm[0] !== 'else') continue
+        if (seen++) live.set(out)
+        labels.push(label)
+        sets.push(out)
+        for (let i = arm.length - 1; i > 0; i--) if (Array.isArray(arm[i])) back(arm[i])
+        labels.pop()
+        sets.pop()
+        if (seen > 1) join(live, first)
+        else first = hold()
+      }
+      if (seen < 2) join(live, out)
+      held = at
+      for (let i = n.length - 1; i > 0; i--) if (Array.isArray(n[i]) && n[i][0] !== 'then' && n[i][0] !== 'else') back(n[i])
+    }
+    back(fn)
+    for (const [n, read] of reads) if (!read) { n.length = 1; n[0] = 'nop' }
+  })
+  return ast
+}
+
 /**
  * Merge alias locals: `(local.set $A (local.tee $B V))` writes the same value into
  * two slots. When that is the ONLY write either local ever gets, their write
@@ -6110,403 +6230,6 @@ const tailmerge = (ast) => {
  * @param {Array} ast
  * @returns {Array}
  */
-// ==================== DEAD CONSTANT STORE ELIMINATION ====================
-/** Drop `local.set $x (T.const k)` whose stored value can never be READ:
- *  every path from the store reaches another WRITE of $x, a return/
- *  unreachable, or function end before any `local.get $x`. The motivating
- *  shape: an inliner zero-initializes its temps at loop-body top while every
- *  read sits inside the one dispatch arm that overwrites them first — dozens
- *  of dead stores per iteration on schema-dispatch kernels. Locals are
- *  function-private, so calls are transparent to the analysis.
- *
- *  First-x-op scan in evaluation order over structured control, with DATA
- *  continuations (x-free; evaluated per query): statement lists thread
- *  {list, i, k, env}; `br` follows its label's continuation — a loop label
- *  re-enters the body top (cycle-guarded: revisiting a spinning loop reports
- *  'get' = keep); `if`/`br_if`/`br_table` combine paths (any 'get' wins,
- *  all-'set' clears); return/unreachable/function-end are 'set' (the local
- *  is dead there). Unknown labels report 'get'. Dropping is confluent: a
- *  killer store that is itself dropped was proven dead by a LATER write on
- *  the same paths, so the earlier candidate's kill transfers transitively.
- *  Runs before coalesce — slot sharing would alias liveness across names. */
-const deadset = (ast) => {
-  const DONE = { done: true }
-  const SETK = { set: true }
-  const isConstNode = (c) => Array.isArray(c) && typeof c[0] === 'string' && c[0].endsWith('.const')
-  walkN(ast, (fn) => {
-    if (!Array.isArray(fn) || fn[0] !== 'func') return
-    let steps = 0
-    const combine = (a, b) => (a === 'get' || b === 'get') ? 'get' : 'set'
-    // ITERATIVE evaluator: the sequential scan (thousands of straight-line
-    // nodes) is a while-loop over an explicit work state — only genuine FORKS
-    // (if-arms, br_if's two paths, br_table fan-out, loop re-entry) recurse,
-    // so stack depth is bounded by control NESTING, not code length (the CPS
-    // draft blew the stack on the watr-compiler corpus function). A scan that
-    // ends in a continuation hands it back to evalK's loop rather than calling
-    // evalK, and evalK scans a list position in its loop rather than calling S:
-    // as two calls a frame each, a run of 2,500 ifs (each a fork whose
-    // fall-through continues the scan) overflowed the stack.
-    const evalK = (x, k, spin, depth) => {
-      while (true) {
-        if (++steps > 200000 || depth > 512) return 'get'
-        if (k.done || k.set) return 'set'
-        if (k.jump) return k.t ? followLabel(x, k.t, spin, depth + 1) : 'get'
-        if (k.brif) {
-          // taken path recurses (bounded by the depth cap); the not-taken
-          // fall-through CONTINUES this loop — keeps br_if chains linear.
-          if ((k.t ? followLabel(x, k.t, spin, depth + 1) : 'get') === 'get') return 'get'
-          k = k.k; continue
-        }
-        if (k.table) {
-          let st = 'set'
-          for (const l of k.labels) {
-            const t = k.env[l]
-            st = combine(st, t ? followLabel(x, t, spin, depth + 1) : 'get')
-            if (st === 'get') break
-          }
-          return st
-        }
-        if (k.arms) {
-          // an arm hitting neither get nor set falls through to the join and
-          // continues into k.k inside the recursion (depth-capped).
-          if ((k.thn ? S(x, { list: k.thn, i: 1, k: k.k, env: k.env }, spin, depth + 1) : evalK(x, k.k, spin, depth + 1)) === 'get') return 'get'
-          if (!k.els) { k = k.k; continue }
-          depth++
-          const r = scan(x, { list: k.els, i: 1, k: k.k, env: k.env }, spin, depth)
-          if (typeof r === 'string') return r
-          k = r; continue
-        }
-        if (k.i >= k.list.length) { k = k.k; continue }
-        const r = scan(x, k, spin, depth)
-        if (typeof r === 'string') return r
-        k = r
-      }
-    }
-    const S = (x, pos, spin, depth) => {
-      const r = scan(x, pos, spin, depth)
-      return typeof r === 'string' ? r : evalK(x, r, spin, depth)
-    }
-    // scan consumes a list-position continuation {list, i, k, env}: scan forward
-    // node by node, descending into node children by PUSHING list positions. It
-    // answers 'get' or 'set', or the fork continuation to evaluate next.
-    const scan = (x, pos, spin, depth) => {
-      let { list, i, k, env } = pos
-      // the current "rest" continuation as data (rebuilt lazily on descend)
-      const restK = () => ({ list, i: i + 1, k, env })
-      while (true) {
-        if (++steps > 200000 || depth > 512) return 'get'
-        if (i >= list.length) {
-          // unwind plain list-position continuations IN-LOOP — recursing per
-          // hop stacked one frame per scanned non-leaf node (kernel-size
-          // functions overflowed); only terminal/fork kinds leave the loop.
-          let u = k
-          while (!u.done && !u.set && !u.jump && !u.brif && !u.table && !u.arms && u.i >= u.list.length) u = u.k
-          if (u.done || u.set) return 'set'
-          if (u.jump || u.brif || u.table || u.arms) return u
-          list = u.list; i = u.i; env = u.env; k = u.k
-          continue
-        }
-        const n = list[i]
-        if (!Array.isArray(n)) { i++; continue }
-        const op = n[0]
-        if (op === 'local.get') {
-          if (n[1] === x) return 'get'
-          i++; continue
-        }
-        if (op === 'local.set' || op === 'local.tee') {
-          const k2 = n[1] === x ? SETK : restK()
-          if (n.length > 2 && Array.isArray(n[2])) { list = n; i = 2; k = k2; continue }
-          if (n[1] === x) return 'set'
-          i++; continue
-        }
-        if (op === 'return' || op === 'unreachable' || op === 'throw' || op === 'throw_ref' || op === 'rethrow') {
-          // throw is terminal here: every ENCLOSING in-function catch edge was
-          // verified 'set' when the scan entered its try_table (below), and an
-          // uncaught throw unwinds out of the function, where locals die
-          if (n.length > 1 && Array.isArray(n[1])) { list = n; i = 1; k = SETK; continue }
-          return 'set'
-        }
-        if (op === 'try_table') {
-          // EXCEPTION EDGES: any instruction inside the body can transfer to a
-          // catch label with the candidate's value LIVE. Verify every catch
-          // continuation is 'set' at entry; only then is the body scannable as
-          // straight-line (a mid-body throw lands somewhere the value is dead).
-          let j = 1, label = null
-          if (typeof n[1] === 'string' && n[1][0] === '$') { label = n[1]; j = 2 }
-          let env2 = env
-          if (label) { env2 = { ...env }; env2[label] = { exit: true, k: restK() } }
-          while (j < n.length && Array.isArray(n[j]) && (n[j][0] === 'result' || n[j][0] === 'type')) j++
-          for (; j < n.length && Array.isArray(n[j]) && (n[j][0] === 'catch' || n[j][0] === 'catch_ref'
-              || n[j][0] === 'catch_all' || n[j][0] === 'catch_all_ref'); j++) {
-            const t = env2[n[j][n[j].length - 1]]
-            if (!t || followLabel(x, t, spin, depth + 1) === 'get') return 'get'
-          }
-          k = restK(); list = n; i = j; env = env2; continue
-        }
-        // a branch's operands (a carried value, then br_if's condition) are
-        // evaluated before it jumps: scan them all, then follow the label
-        if (op === 'br') {
-          const t = env[n[1]]
-          const ops = n.filter((c, j) => j > 1 && Array.isArray(c))
-          const cont = { jump: true, t }
-          if (ops.length) { list = [null, ...ops]; i = 1; k = cont; continue }
-          return cont
-        }
-        if (op === 'br_if') {
-          const t = env[n[1]]
-          const cont = { brif: true, t, k: restK(), env }
-          const ops = n.filter((c, j) => j > 1 && Array.isArray(c))
-          if (ops.length) { list = [null, ...ops]; i = 1; k = cont; continue }
-          return cont
-        }
-        if (op === 'br_table') {
-          const labels = [], ops = []
-          for (let j = 1; j < n.length; j++) {
-            if (typeof n[j] === 'string') labels.push(n[j])
-            else if (Array.isArray(n[j])) ops.push(n[j])
-          }
-          const cont = { table: true, labels, env }
-          if (ops.length) { list = [null, ...ops]; i = 1; k = cont; continue }
-          return cont
-        }
-        if (op === 'if') {
-          let j = 1, label = null
-          if (typeof n[1] === 'string' && n[1][0] === '$') { label = n[1]; j = 2 }
-          let cond = null, thn = null, els = null
-          for (; j < n.length; j++) {
-            const c = n[j]
-            if (!Array.isArray(c)) continue
-            if (c[0] === 'then') thn = c
-            else if (c[0] === 'else') els = c
-            else if (c[0] !== 'result') cond = c
-          }
-          const env2 = label ? { ...env, [label]: { exit: true, k: restK() } } : env
-          const cont = { arms: true, thn, els, k: restK(), env: env2 }
-          if (cond) { list = [null, cond]; i = 1; k = cont; env = env2; continue }
-          return cont
-        }
-        if (op === 'block' || op === 'loop') {
-          let j = 1, label = null
-          if (typeof n[1] === 'string' && n[1][0] === '$') { label = n[1]; j = 2 }
-          while (j < n.length && Array.isArray(n[j]) && n[j][0] === 'result') j++
-          let env2 = env
-          if (label) {
-            env2 = { ...env }
-            env2[label] = op === 'block' ? { exit: true, k: restK() } : { loop: n, i: j, k: restK(), env: env2 }
-          }
-          k = restK(); list = n; i = j; env = env2; continue
-        }
-        // generic node: descend into children, rest of this list follows
-        k = restK(); list = n; i = 1; continue
-      }
-    }
-    const followLabel = (x, t, spin, depth) => {
-      if (t.exit) return evalK(x, t.k, spin, depth)
-      if (spin.has(t.loop)) return 'get'
-      spin.add(t.loop)
-      const r = S(x, { list: t.loop, i: t.i, k: t.k, env: t.env }, spin, depth)
-      spin.delete(t.loop)
-      return r
-    }
-
-    // Whether a path from after each const store of `x` reads x before a write, by
-    // one walk of the function backward, on the scan's own model of the code: the
-    // same nodes branch, end and read, every other node runs its children in order
-    // and goes on (a branch the scan does not follow is no branch here either), a
-    // label it cannot resolve reads. Where this says no path reads, the scan still
-    // decides (its caps and its loop re-entry answer 'get' where this answers
-    // dead); where a path reads, the scan answers 'get' too, and is skipped. Taken
-    // for a local once a scan of one of its stores passed LONG steps: scanned from
-    // each, the stores in the n arms of a run of ifs took the square of n
-    // (a switch of 10,000 breaks lowered, each arm's store scanning the arms after).
-    const LONG = 2000
-    const liveAfter = new Map()   // local → Map(store → a path reads the local after it)
-    // The walk recurses a level of the tree a frame or two; past LIVE_DEPTH levels it
-    // gives up, and the local's stores are scanned as before: walked whole, 300
-    // nested trys (609 levels) ran out of stack where the scans had held.
-    const LIVE_DEPTH = 200
-    const backward = (x) => {
-      const after = new Map(), labels = []
-      let catchLive = 0, level = 0, deep = false
-      const target = (name) => { for (let i = labels.length - 1; i >= 0; i--) if (labels[i][0] === name) return labels[i][1]; return true }
-      const list = (ns, from, out) => { for (let i = ns.length - 1; i >= from; i--) out = node(ns[i], out); return out }
-      const labelOf = (n) => typeof n[1] === 'string' && n[1][0] === '$' ? n[1] : null
-      const node = (n, out) => {
-        if (deep || !Array.isArray(n)) return out
-        if (level >= LIVE_DEPTH) { deep = true; return out }
-        level++
-        const r = step(n, out)
-        level--
-        return r
-      }
-      const step = (n, out) => {
-        const op = n[0]
-        if (op === 'local.get') return n[1] === x ? true : out
-        if (op === 'local.set' || op === 'local.tee') {
-          if (op === 'local.set' && n[1] === x && n.length === 3 && isConstNode(n[2])) after.set(n, out || catchLive > 0)
-          const o = n[1] === x ? false : out
-          return n.length > 2 && Array.isArray(n[2]) ? list(n, 2, o) : o
-        }
-        if (op === 'return' || op === 'unreachable' || op === 'throw' || op === 'throw_ref' || op === 'rethrow')
-          return n.length > 1 && Array.isArray(n[1]) ? list(n, 1, false) : false
-        if (op === 'try_table') {
-          let j = 1
-          const label = labelOf(n)
-          if (label) { labels.push([label, out]); j = 2 }
-          while (j < n.length && Array.isArray(n[j]) && (n[j][0] === 'result' || n[j][0] === 'type')) j++
-          let live = false
-          for (; j < n.length && Array.isArray(n[j]) && (n[j][0] === 'catch' || n[j][0] === 'catch_ref'
-              || n[j][0] === 'catch_all' || n[j][0] === 'catch_all_ref'); j++) live ||= target(n[j][n[j].length - 1])
-          if (live) catchLive++
-          const body = list(n, j, out)
-          if (live) catchLive--
-          const r = live || body
-          if (label) labels.pop()
-          return r
-        }
-        const ops = (from) => n.filter((c, j) => j >= from && Array.isArray(c))
-        if (op === 'br') return list([null, ...ops(2)], 1, target(n[1]))
-        if (op === 'br_if') return list([null, ...ops(2)], 1, target(n[1]) || out)
-        if (op === 'br_table') {
-          let live = false
-          for (let j = 1; j < n.length; j++) if (typeof n[j] === 'string') live ||= target(n[j])
-          return list([null, ...ops(1)], 1, live)
-        }
-        if (op === 'if') {
-          let j = 1
-          const label = labelOf(n)
-          if (label) j = 2
-          let cond = null, thn = null, els = null
-          for (; j < n.length; j++) {
-            const c = n[j]
-            if (!Array.isArray(c)) continue
-            if (c[0] === 'then') thn = c
-            else if (c[0] === 'else') els = c
-            else if (c[0] !== 'result') cond = c
-          }
-          if (label) labels.push([label, out])
-          const yes = thn ? list(thn, 1, out) : out, no = els ? list(els, 1, out) : out
-          const arms = yes || no
-          if (label) labels.pop()
-          return cond ? node(cond, arms) : arms
-        }
-        if (op === 'block' || op === 'loop') {
-          let j = 1
-          const label = labelOf(n)
-          if (label) j = 2
-          while (j < n.length && Array.isArray(n[j]) && n[j][0] === 'result') j++
-          if (op === 'block' || !label) {
-            if (label) labels.push([label, out])
-            const r = list(n, j, out)
-            if (label) labels.pop()
-            return r
-          }
-          // the head is live where the body is: a false start, then the body again
-          let head = false
-          for (;;) {
-            labels.push([label, head])
-            const r = list(n, j, out)
-            labels.pop()
-            if (r === head) return r
-            head = r
-          }
-        }
-        return list(n, 1, out)
-      }
-      list(fn, bodyStart, false)
-      return deep ? new Map() : after
-    }
-
-    // Driver: mirror S's environment construction structurally; at each
-    // const-store candidate evaluate its continuation. Collect first, drop
-    // after (queries must all see the original tree). `catches` carries the
-    // continuations of every ENCLOSING try_table's catch labels — an exception
-    // between the candidate and its killer write lands there with the value
-    // live, so each must also prove 'set'.
-    const drops = []
-    const driveList = (list, i, k, env, catches) => {
-      for (; i < list.length; i++) driveNode(list[i], { list, i: i + 1, k, env }, env, catches)
-    }
-    const driveNode = (n, k, env, catches) => {
-      if (!Array.isArray(n)) return
-      const op = n[0]
-      if (op === 'local.set' && n.length === 3 && isConstNode(n[2])) {
-        if (liveAfter.get(n[1])?.get(n)) return
-        steps = 0
-        let st = evalK(n[1], k, new Set(), 0)
-        for (const t of catches) {
-          if (st === 'get') break
-          st = t == null ? 'get' : combine(st, followLabel(n[1], t, new Set(), 0))
-        }
-        if (st === 'set') drops.push(n)
-        if (steps > LONG && !liveAfter.has(n[1])) liveAfter.set(n[1], backward(n[1]))
-        return
-      }
-      if (op === 'if') {
-        let i = 1, label = null
-        if (typeof n[1] === 'string' && n[1][0] === '$') { label = n[1]; i = 2 }
-        const env2 = label ? { ...env, [label]: { exit: true, k } } : env
-        let thn = null, els = null
-        for (let j = i; j < n.length; j++) {
-          const c = n[j]
-          if (Array.isArray(c) && c[0] === 'then') thn = c
-          else if (Array.isArray(c) && c[0] === 'else') els = c
-        }
-        for (; i < n.length; i++) {
-          const c = n[i]
-          if (!Array.isArray(c)) continue
-          if (c[0] === 'then' || c[0] === 'else') driveList(c, 1, k, env2, catches)
-          else if (c[0] !== 'result') driveNode(c, { arms: true, thn, els, k, env: env2 }, env2, catches)
-        }
-        return
-      }
-      if (op === 'block' || op === 'loop') {
-        let i = 1, label = null
-        if (typeof n[1] === 'string' && n[1][0] === '$') { label = n[1]; i = 2 }
-        while (i < n.length && Array.isArray(n[i]) && n[i][0] === 'result') i++
-        let env2 = env
-        if (label) {
-          env2 = { ...env }
-          env2[label] = op === 'block' ? { exit: true, k } : { loop: n, i, k, env: env2 }
-        }
-        driveList(n, i, k, env2, catches)
-        return
-      }
-      if (op === 'try_table') {
-        let i = 1, label = null
-        if (typeof n[1] === 'string' && n[1][0] === '$') { label = n[1]; i = 2 }
-        let env2 = env
-        if (label) { env2 = { ...env }; env2[label] = { exit: true, k } }
-        while (i < n.length && Array.isArray(n[i]) && (n[i][0] === 'result' || n[i][0] === 'type')) i++
-        const inner = [...catches]
-        for (; i < n.length && Array.isArray(n[i]) && (n[i][0] === 'catch' || n[i][0] === 'catch_ref'
-            || n[i][0] === 'catch_all' || n[i][0] === 'catch_all_ref'); i++) {
-          // null marks an unresolvable catch label — candidates under it always keep
-          inner.push(env2[n[i][n[i].length - 1]] ?? null)
-        }
-        driveList(n, i, k, env2, inner)
-        return
-      }
-      // a branch's operands (a carried value, a test, an index) run before it jumps: a store
-      // among them goes on into the branch, as the scan's own `br`/`br_if`/`br_table` do, not
-      // past it (a store in the value a taken br_if carries reaches what follows its label)
-      if (op === 'br' || op === 'br_if' || op === 'br_table') {
-        const kb = op === 'br' ? { jump: true, t: env[n[1]] } : op === 'br_if' ? { brif: true, t: env[n[1]], k, env }
-          : { table: true, labels: n.filter((c, j) => j > 0 && typeof c === 'string'), env }
-        driveList([null, ...n.filter((c, j) => j > 0 && Array.isArray(c))], 1, kb, env, catches)
-        return
-      }
-      driveList(n, 1, k, env, catches)
-    }
-    let bodyStart = typeof fn[1] === 'string' && fn[1][0] === '$' ? 2 : 1
-    while (bodyStart < fn.length && Array.isArray(fn[bodyStart]) &&
-      (fn[bodyStart][0] === 'param' || fn[bodyStart][0] === 'result' || fn[bodyStart][0] === 'local' || fn[bodyStart][0] === 'export' || fn[bodyStart][0] === 'type')) bodyStart++
-    driveList(fn, bodyStart, DONE, {}, [])
-    for (const n of drops) { n.length = 1; n[0] = 'nop' }
-  })
-  return ast
-}
-
 const mergeLocals = (ast) => {
   walkN(ast, (fn) => {
     if (!Array.isArray(fn) || fn[0] !== 'func') return
