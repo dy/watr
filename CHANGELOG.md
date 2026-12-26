@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v5.13.11
+
+- `optimize` takes less time over a large module: 11.6 MB of text in 4.0 s, was 5.8; 2.4 MB in 1.0 s, was 1.3 (Apple M4 Max). `propagate`, `inlineOnce`, `dedupe`, `packData`, `guardRefine` and `coalesceLocals` ask first what decides whether a walk is needed.
+- `deadset` keeps a store whose local a `throw` carries: `(local.set $x (i32.const 1)) (throw $e (local.get $x))` lost it, and the exception carried 0.
+- `deadset` answers every constant store of a function by one walk backward, and drops the ones its scans gave up on past 200,000 steps.
+- A string literal's bytes are read in one pass: 300,000 of them in 5 ms, was 70.
+
 ## v5.13.10
 
 - `vacuum` keeps a `drop` that follows a node popping its operand: of the drops a multi-value call leaves, a pair went and the function no longer validated, or returned another result where a `return` hid the stack.
