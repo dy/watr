@@ -34,7 +34,13 @@ if (isWasm) {
   const runtime = process.env.JZ_ROOT ? pathToFileURL(resolve(process.env.JZ_ROOT, 'interop.js')).href : 'jz/interop'
   const { instantiate } = await import(runtime)
   const wasmBytes = readFileSync(new URL('../dist/watr.wasm', import.meta.url))
-  const { exports } = instantiate(wasmBytes, { memory: 4096 })
+  // An instance frees nothing, and the interop reads an array's address past 2 GB as negative:
+  // past 1 GB the next call starts a fresh one (every result is a copy, none points into the old).
+  let inst
+  const exports = Object.fromEntries(['parse', 'print', 'compile'].map(name => [name, (...args) => {
+    if (!(inst?.exports.memory.buffer.byteLength < 2 ** 30)) inst = instantiate(wasmBytes, { memory: 4096 })
+    return inst.exports[name](...args)
+  }]))
 
   // polyfill emits raw BigInt leaves (i64 sign_ext shifts, trunc_sat clamp
   // bounds, extended_const folds) — a plain BigInt can't cross the wasm
