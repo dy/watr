@@ -2632,17 +2632,26 @@ const foldStrProbes = (fn) => {
 
 const EMPTY_SET = new Set()
 
+const intVal = (n) => {
+  if (!Array.isArray(n) || n.length !== 2 || (n[0] !== 'i32.const' && n[0] !== 'i64.const')) return null
+  const v = typeof n[1] === 'string' ? Number(n[1].replaceAll('_', '')) : Number(n[1])
+  return Number.isFinite(v) ? v : null
+}
+
+/** Whether `n` reads a tag in one of the three forms: the shift of A and B, or C's call. */
+const readsTag = (n) => {
+  if (n[0] === 'call' ? n[1] === '$__ptr_type' : n[0] === 'i64.shr_u' && intVal(n[2]) === 47) return true
+  for (let i = 1; i < n.length; i++) if (Array.isArray(n[i]) && readsTag(n[i])) return true
+  return false
+}
+
 const refineGuards = (fn) => {
+  if (!readsTag(fn)) return
   const ptrAlias = new Map()  // i64 local → f64 source local (reinterpret copy)
   const tagAlias = new Map()  // i32 local → f64 source local (holds tag(X))
   const eqFact = new Map()    // f64 local → known tag K
   const neFact = new Map()    // f64 local → Set of excluded tags
 
-  const intVal = (n) => {
-    if (!Array.isArray(n) || n.length !== 2 || (n[0] !== 'i32.const' && n[0] !== 'i64.const')) return null
-    const v = typeof n[1] === 'string' ? Number(n[1].replaceAll('_', '')) : Number(n[1])
-    return Number.isFinite(v) ? v : null
-  }
   const i32Val = (n) => Array.isArray(n) && n[0] === 'i32.const' ? intVal(n) : null
 
   // PTR node → f64 source local, or null.
@@ -2685,9 +2694,15 @@ const refineGuards = (fn) => {
     if (!Array.isArray(n)) return EMPTY_SET
     let s = writesMemo.get(n)
     if (s) return s
-    s = new Set()
-    if ((n[0] === 'local.set' || n[0] === 'local.tee') && typeof n[1] === 'string') s.add(n[1])
-    for (let i = 1; i < n.length; i++) for (const w of writesOf(n[i])) s.add(w)
+    // (a set is read, not written, once a node has it: most nodes write nothing or what one child writes)
+    s = EMPTY_SET
+    let own = false
+    const add = (w) => { if (s.has(w)) return; if (!own) { s = new Set(s); own = true } s.add(w) }
+    for (let i = 1; i < n.length; i++) {
+      const c = writesOf(n[i])
+      if (s === EMPTY_SET) s = c; else if (c !== s) for (const w of c) add(w)
+    }
+    if ((n[0] === 'local.set' || n[0] === 'local.tee') && typeof n[1] === 'string') add(n[1])
     writesMemo.set(n, s)
     return s
   }
@@ -7686,23 +7701,33 @@ const coalesceLocals = (ast) => {
       while (k >= 0 && condStack[k].bothW && condStack[k].bothW.has(name)) k--
       return k >= 0 ? condStack[k] : null
     }
+    // the local a statement writes, or null
+    const setName = (st) => Array.isArray(st) && (st[0] === 'local.set' || st[0] === 'local.tee') && typeof st[1] === 'string' ? st[1] : null
+    // whether both arms write some local at statement level: few do, and the rest need no walk
+    const bothSet = (a, b) => {
+      for (let i = 1; i < a.length; i++) {
+        const x = setName(a[i])
+        if (x !== null) for (let k = 1; k < b.length; k++) if (setName(b[k]) === x) return true
+      }
+      return false
+    }
+    const leaves = (x) => {
+      const o = Array.isArray(x) ? x[0] : x
+      if (o === 'br' || o === 'br_if' || o === 'br_table' || o === 'return' || o === 'unreachable' ||
+          o === 'throw' || o === 'return_call' || o === 'return_call_indirect') return true
+      if (Array.isArray(x)) for (let i = 1; i < x.length; i++) if (leaves(x[i])) return true
+      return false
+    }
     // statement-level writes of a branch-free arm; null when the arm can exit early
     const armSets = (arm) => {
-      let ok = true
-      walk(arm, x => {
-        const o = Array.isArray(x) ? x[0] : x
-        if (o === 'br' || o === 'br_if' || o === 'br_table' || o === 'return' || o === 'unreachable' ||
-            o === 'throw' || o === 'return_call' || o === 'return_call_indirect') ok = false
-      })
-      if (!ok) return null
+      if (leaves(arm)) return null
       // A write counts only where the arm read nothing of the local before it:
       // `(local.set $r (f64.add (local.get $r) …))`, or a read in an earlier
       // statement, takes the value the arm was entered with.
       const set = new Set(), read = new Set()
       const reads = (x) => walk(x, y => { if (Array.isArray(y) && y[0] === 'local.get' && typeof y[1] === 'string') read.add(y[1]) })
       for (let k = 1; k < arm.length; k++) {
-        const st = arm[k]
-        const sets = Array.isArray(st) && (st[0] === 'local.set' || st[0] === 'local.tee') && typeof st[1] === 'string'
+        const st = arm[k], sets = setName(st) !== null
         if (sets) for (let j = 2; j < st.length; j++) reads(st[j]); else reads(st)
         if (sets && !read.has(st[1])) set.add(st[1])
       }
@@ -7780,7 +7805,7 @@ const coalesceLocals = (ast) => {
         let bothW = null
         if (isIf) {
           const { thenBranch, elseBranch } = parseIf(n)
-          if (thenBranch && elseBranch) {
+          if (thenBranch && elseBranch && bothSet(thenBranch, elseBranch)) {
             const a = armSets(thenBranch), b = armSets(elseBranch)
             if (a && b) { bothW = new Set(); for (const x of a) if (b.has(x)) bothW.add(x); if (!bothW.size) bothW = null }
           }
