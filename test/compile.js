@@ -2560,6 +2560,14 @@ t('compile: branch hints - multiple hints in one function', () => {
   is(inst.exports.test(1, 0), 5)
 })
 
+t('compile: branch hints - a section of more bytes than a call takes arguments', () => {
+  const n = 60000
+  const hinted = Array(n).fill('(@metadata.code.branch_hint "\\00") (if (local.get 0) (then (nop)))').join('\n')
+  const wasm = compile(parse(`(module (func (export "test") (param i32) (result i32) ${hinted} (i32.const 7)))`, { annotations: true }))
+  is(WebAssembly.Module.customSections(new WebAssembly.Module(wasm), 'metadata.code.branch_hint')[0].byteLength > 4 * n, true)
+  is(new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports.test(1), 7)
+})
+
 t('compile: metadata absolute offsets - single function', () => {
   let wasm = rawCompile(parse(`(module
     (func (export "f") (result i32)

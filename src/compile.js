@@ -305,13 +305,13 @@ function assemble(nodes, sizeOnly) {
 
   // Generate metadata custom sections
   const binMeta = () => {
-    const sections = []
+    let sections = []
     for (const type in ctx.metadata) {
       const name = vec(str(`"metadata.code.${type}"`))
       const content = vec(ctx.metadata[type].map(([funcIdx, instances]) =>
         [...uleb(funcIdx), ...vec(instances.map(([pos, data]) => [...uleb(pos), ...vec(data)]))]
       ))
-      sections.push(0, ...vec([...name, ...content]))
+      sections = [...sections, 0, ...vec([...name, ...content])]  // (no push of a spread: a call takes some 120,000 arguments)
     }
     return sections
   }
