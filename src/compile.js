@@ -370,9 +370,9 @@ function assemble(nodes, sizeOnly) {
     bin(SECTION.start, false),
     elemSection,
     bin(SECTION.datacount, false),
+    metaSection, // ahead of the code it is of: an engine that compiles as it reads has the hints in time
     codeSection,
     codeBytes,
-    metaSection,
     dataSection
   ]
 

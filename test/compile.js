@@ -2645,6 +2645,10 @@ t('compile: baked metadata offsets are function-body-relative — match wabt', (
   is(hints.length, 1, 'one baked hint (guards against vacuous [] == [])')
   is(hints[0].pos, 7, 'function-body-relative: 5-byte locals vec + 2-byte local.get')
   is(JSON.stringify(hints), JSON.stringify(codeMeta(ref, 'branch_hint')), 'baked offsets match wabt')
+  // the branch hinting proposal: one section, before the code section (id 10)
+  const ids = [], at = (p, n = 0, s = 0) => { let b; do { b = wasm[p++]; n |= (b & 0x7f) << s; s += 7 } while (b & 0x80); return [n, p] }
+  for (let p = 8; p < wasm.length;) { ids.push(wasm[p]); const [n, from] = at(p + 1); p = from + n }
+  ok(ids.lastIndexOf(0) < ids.indexOf(10), 'the hints stand before the code')
   // returned absolute offset still lands on the branch op (0x04 = if)
   is(wasm[wasm.metadata.branch_hint[0][0]], 0x04, 'absolute offset points at if')
 })
