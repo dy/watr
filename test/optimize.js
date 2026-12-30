@@ -6527,3 +6527,20 @@ test('kept: the store is bounded, and what every module takes stays in it', () =
   optimize(parse(`(module ${hot})`), { kept })
   assert.equal(kept.get('')[2], made, 'the function every module brought is still taken')
 })
+
+test('a vector test asked again is kept as the word it is', () => {
+  const tests = ['v128.any_true', 'i8x16.all_true', 'i32x4.bitmask']
+  for (const t of tests) {
+    const e = `(${t} (v128.or (local.get $a) (local.get $b)))`
+    const src = `(module (memory 1) (data (i32.const 0) "\\03\\00\\00\\00\\05\\00\\00\\00\\07\\00\\00\\00\\09\\00\\00\\80")
+      (func (export "f") (param $p i32) (result i32) (local $a v128) (local $b v128) (local $r i32)
+        (local.set $a (v128.load (local.get $p))) (local.set $b (v128.load offset=16 (local.get $p)))
+        (if ${e} (then (local.set $r (i32.add (local.get $r) (i32.load (local.get $p))))))
+        (if ${e} (then (local.set $r (i32.mul (local.get $r) (i32.load offset=4 (local.get $p))))))
+        (if ${e} (then (local.set $r (i32.mul (local.get $r) (i32.load offset=8 (local.get $p))))))
+        (local.get $r)))`
+    const run = (tree) => new WebAssembly.Instance(new WebAssembly.Module(compile(tree))).exports.f
+    const plain = run(parse(src)), kept = run(optimize(parse(src)))
+    for (const p of [0, 4, 64]) assert.equal(kept(p), plain(p), `${t} at ${p}`)
+  }
+})

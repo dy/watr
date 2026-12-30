@@ -182,7 +182,7 @@ for (let i = 0, code = 0; i < TABLE.length; i++) {
 /**
  * Result value-type of an instruction, inferred from its name — the single
  * source of truth for both constant folding and import type-inference.
- * Comparisons and `eqz` on scalar int/float collapse to `i32`; otherwise the
+ * Comparisons and `eqz` on scalar int/float and `v128.any_true` collapse to `i32`; otherwise the
  * type is the name prefix (`i32.add`→`i32`, `f64.sqrt`→`f64`). Returns null
  * when the type can't be inferred from the name alone.
  *
@@ -197,6 +197,7 @@ export const resultType = (op) => {
   const scalar = prefix === 'i32' || prefix === 'i64' || prefix === 'f32' || prefix === 'f64'
   // comparisons & eqz on scalar types yield i32 regardless of operand type
   if (scalar && /^(eqz?|ne|[lg][te])(_[su])?$/.test(op.slice(dot + 1))) return 'i32'
+  if (op === 'v128.any_true') return 'i32'
   if (scalar || prefix === 'v128') return prefix
   if (op === 'memory.size' || op === 'memory.grow') return 'i32'
   return null
